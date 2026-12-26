@@ -1,0 +1,83 @@
+MOD 				:= ryzen_smu
+VERSION				:= 0.4.2
+TARGET				:= $(shell uname -r)
+DKMS_ROOT_PATH			:= /usr/src/$(MOD)-$(VERSION)
+DKMS_STAGE_DIR			?= $(DKMS_ROOT_PATH)
+
+KERNEL_MODULES			:= /lib/modules/$(TARGET)
+
+ifneq ("","$(wildcard /usr/src/linux-headers-$(TARGET)/*)")
+	KERNEL_BUILD		:= /usr/src/linux-headers-$(TARGET)
+else
+ifneq ("","$(wildcard /usr/src/kernels/$(TARGET)/*)")
+	KERNEL_BUILD		:= /usr/src/kernels/$(TARGET)
+else
+	KERNEL_BUILD		:= $(KERNEL_MODULES)/build
+endif
+endif
+
+# A clang-built kernel records clang-only flags (-mstack-alignment,
+# -mretpoline-external-thunk, ...) that gcc rejects, so match its toolchain
+# unless LLVM= is given explicitly.
+ifeq ($(origin LLVM), undefined)
+ifneq ($(shell grep -qs '^CONFIG_CC_IS_CLANG=y' $(KERNEL_BUILD)/.config && echo y),)
+LLVM				:= 1
+endif
+endif
+KMAKE				:= $(MAKE) -C $(KERNEL_BUILD) M=$(CURDIR) $(if $(LLVM),LLVM=$(LLVM))
+
+obj-m				:= $(MOD).o
+$(MOD)-objs		 	:= drv.o smu.o
+
+.PHONY: all modules clean dkms-stage dkms-install dkms-uninstall insmod checkmod
+
+all: modules
+
+debug:
+	@$(KMAKE) ccflags-y+=-DDEBUG modules
+
+modules:
+	@$(KMAKE) modules
+
+clean:
+	@$(KMAKE) clean
+	rm -rf *.o
+
+define stage_dkms_sources
+mkdir -p "$(1)"; \
+cp -f "$(CURDIR)/Makefile" "$(CURDIR)/LICENSE" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(1)/"; \
+sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" "$(CURDIR)/dkms.conf" > "$(1)/dkms.conf"; \
+printf '%s\n' "$(VERSION)" > "$(1)/VERSION"
+endef
+
+dkms-stage:
+	set -e; $(call stage_dkms_sources,$(DKMS_STAGE_DIR))
+
+dkms-install:
+	@set -e; \
+	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)")"; \
+	if [ -z "$$status" ]; then \
+		$(call stage_dkms_sources,$(DKMS_ROOT_PATH)); \
+		dkms add -m "$(MOD)" -v "$(VERSION)"; \
+	fi; \
+	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)")"; \
+	case "$$status" in \
+		*": installed"*) exit 0 ;; \
+		*": built"*) ;; \
+		*) dkms build -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" ;; \
+	esac; \
+	dkms install -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)"
+
+dkms-uninstall:
+	dkms remove ryzen_smu/$(VERSION) --all
+	rm -rf $(DKMS_ROOT_PATH)
+
+insmod:
+	sudo rmmod $(MOD).ko; true
+	sudo insmod $(MOD).ko
+
+checkmod:
+	lsmod | grep $(MOD)
+	cat /proc/modules | grep $(MOD)
+	cat /sys/kernel/$(MOD)_drv/drv_version
+	modinfo $(MOD)

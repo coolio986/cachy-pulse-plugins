@@ -1,6 +1,6 @@
 # Cachy Pulse plugins
 
-Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that work on every PC need Cachy Pulse 1.3 or newer, Fan control needs 1.2.
+Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that work on every PC need Cachy Pulse 1.3 or newer, Fan control and CPU tuning need 1.2.
 
 | Plugin | What it does | Works on |
 | --- | --- | --- |
@@ -10,8 +10,9 @@ Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that w
 | Updates | Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries | Arch, Debian, Ubuntu, Fedora, openSUSE and relatives |
 | AI servers | Which model servers are up, the loaded model, tokens per second, waiting requests and GPU memory. Knows Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM | Every PC, each with its own servers. This PC shows all of them, and servers you add by address |
 | [Fan control](fan-control/README.md) | Sets the speed of case fans, CPU fans and cooler pumps, fixed or by CPU temperature | This PC only, an MSI board with a Nuvoton NCT6687D |
+| [CPU tuning](cpu-tuning/README.md) | Power, temperature and boost limits and the Curve Optimizer of each core, with timed trials, stability tests and an MCP server for an AI assistant. Never changes the BIOS | This PC only, a Ryzen 7000 desktop processor |
 
-All but Fan control only read, and use no administrator rights. They need `python3` on the PC they look at. Green means fine, yellow means look at it when you have time, red means act.
+All but Fan control and CPU tuning only read, and use no administrator rights. They need `python3` on the PC they look at. Green means fine, yellow means look at it when you have time, red means act.
 
 ## Install
 
@@ -56,4 +57,4 @@ Raise `version` in the `plugin.json` of what changed, then push a tag such as `v
 
 ## License
 
-MIT, see `LICENSE`. The kernel driver in `fan-control/driver` is by its own authors under GPL-2.0-or-later.
+MIT, see `LICENSE`. The kernel driver in `fan-control/driver` is by its own authors under GPL-2.0-or-later, the one in `cpu-tuning/driver` by its own authors under GPL-2.0. CPU tuning also carries a build of zensmu, MIT.

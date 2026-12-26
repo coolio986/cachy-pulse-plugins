@@ -54,6 +54,7 @@ others are shown with a reason, because changing them could only be undone by a 
 - `trial` is `{"id": "7", "actor": "ai", "settings": {...}, "remaining_s": 41, "total_s": 60, "note": "..."}`.
 - `test` is `{"id": "3", "actor": "user", "cores": [0, 1], "done": [0], "core": 1, "seconds": 30, "workload": "mixed",
   "remaining_s": 25}`.
+  `remaining_s` is for the whole test, `seconds` for each core.
 - `notice` is a sentence that the user should see, such as why a trial was undone, or null.
 
 `{"op": "telemetry", "seconds": 60}` returns `{"samples": [{"t": 1766786400.0, "ppt_w": 63.0, "tdc_a": 22.5, "edc_a": 89.5,
@@ -82,6 +83,11 @@ least 600 s at the profile's margins.
 | `{"op": "dismiss_notice"}` | user | |
 | `{"op": "set_limits", "limits": {"ppt": [45, 200], "co": [-35, 0]}}` | root | Within zensmu's normal bounds. |
 | `{"op": "set_boot_profile", "name": "Daily"}` | root | null turns it off. Refused unless the profile is no draft and `tested`. |
+
+`test` returns `test`. `revert` while a test runs without a trial only stops the test. A `note` has at most 1000 characters,
+`limit` is at most 500, and `mhz` in a telemetry sample is ordered by physical core.
+
+`keep` is refused with `busy` while a test runs. `admin JSON` prints the reply as JSON on standard output.
 
 Everything that `ai` asks for in this table fails with `ai_off` unless the user allowed it. Reading always works.
 
