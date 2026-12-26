@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -IS
+"""A made-up zensmu for the tests. It keeps the "processor" in the JSON file SIM_STATE and refuses what the real one does.
+
+Besides the settings the file holds what should go wrong:
+  fail      list of settings whose write is refused ("co" for the curve)
+  ignore    list of settings whose write reports success but changes nothing
+  telemetry "ok", "error" or "garbage"; garbage: true makes every command print nonsense
+  temp      Tctl in Celsius
+  bad       {"core": margin}: this core fails a test at that margin or below
+  crash     core whose test dies from a signal
+"""
+import fcntl, json, os, signal, sys, time
+
+PATH = os.environ["SIM_STATE"]
+SPEED = float(os.environ.get("SIM_SPEED", "1"))
+UNITS = {"ppt": "W", "tdc": "A", "edc": "A", "tctl": "C", "scalar": "x", "fmax": "MHz"}
+#          hard minimum and maximum, and the most without --allow-extreme
+BOUNDS = {"ppt": (10, 1000, 230), "tdc": (10, 500, 180), "edc": (10, 500, 240), "tctl": (40, 95, 95),
+          "scalar": (1, 10, 4), "fmax": (2000, 6500, None)}
+
+
+def out(value, code=0):
+    print(json.dumps(value))
+    sys.exit(code)
+
+
+def refuse(kind, text):
+    out({"ok": False, "kind": kind, "error": text}, 1)
+
+
+def cores(sim):
+    return [{"core_index": i, "ccd": i // 8, "core_in_ccd": i % 8, "linux_cpus": [i, i + 16], "margin": m}
+            for i, m in enumerate(sim["co"])]
+
+
+def telemetry(sim):
+    if sim["telemetry"] == "error":
+        refuse("io", "cannot read pm_table: Input/output error")
+    if sim["telemetry"] == "garbage":
+        print("\x00 not json {")
+        sys.exit(0)
+    return {"codename": "raphael", "ppt_limit_w": sim["ppt"] + 0.00002, "ppt_value_w": 62.99, "tdc_limit_a": sim["tdc"] + 0.00002,
+            "tdc_value_a": 22.54, "edc_limit_a": float(sim["edc"]), "edc_value_a": 89.5, "tctl_limit_c": float(sim["tctl"]),
+            "tctl_value_c": sim["temp"], "ccd_temps_c": {"1": 53.375, "2": 31.125}, "fclk_mhz": 2000.0, "uclk_mhz": 3000.0,
+            "mclk_mhz": 3000.0, "vddcr_soc_v": 1.2500027, "vddcr_misc_v": 1.09}
+
+
+def pbo_set(sim, flags):
+    for key, value in flags.items():
+        low, high, soft = BOUNDS[key]
+        if not low <= value <= high:
+            refuse("out_of_bounds", f"value out of safe bounds for pbo.{key}: {value}")
+        if value > (sim["fmax"] + 200 if key == "fmax" else soft):
+            refuse("extreme_value_blocked", f"value {value} for pbo.{key} exceeds conservative safety threshold; pass --allow-extreme to override")
+    for key, value in flags.items():
+        if key in sim["fail"]:
+            refuse("smu_rejected", f"SMU rejected set_{key}")
+        if key not in sim["ignore"]:
+            sim[key] = value
+
+
+def co_set(sim, pairs):
+    for core, margin in pairs:
+        if not 0 <= core < len(sim["co"]) or not -50 <= margin <= 50:
+            refuse("out_of_bounds", f"value out of safe bounds for core {core}: {margin}")
+        if margin < -35:
+            refuse("extreme_value_blocked", f"value {margin} for co_margin exceeds conservative safety threshold (>= -35); pass --allow-extreme to override")
+    if "co" in sim["fail"]:
+        refuse("smu_rejected", "SMU rejected set_co")
+    if "co" not in sim["ignore"]:
+        for core, margin in pairs:
+            sim["co"][core] = margin
+
+
+def test(sim, core, seconds, workload):
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    if sim["crash"] == core:
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGKILL)
+    bad = str(core) in sim["bad"] and sim["co"][core] <= sim["bad"][str(core)]
+    until = time.monotonic() + (0.2 * seconds if bad else seconds) / SPEED
+    parent = os.getppid()
+    while time.monotonic() < until and not stop and os.getppid() == parent and os.path.exists(PATH):   # systemd ends the rest of a service that died
+        time.sleep(0.005)
+    status = "cancelled" if stop else "failed-compute" if bad else "passed"
+    out({"codename": "Raphael (Zen 4 Desktop)", "workload": workload, "passes_completed": 1, "total_duration_secs": seconds,
+         "passed": status == "passed", "cancelled": bool(stop), "failed_cores": [core] if bad else [], "dmesg_readable": True,
+         "results": [{"pass": 1, "core_index": core, "logical_cpu": core, "status": status, "duration_secs": seconds,
+                      "mce_delta_corrected": 0, "mce_delta_uncorrected": 0, "new_mce_lines": [],
+                      "error": "compute mismatch" if bad else None}]}, 0 if status == "passed" else 1)
+
+
+def main():
+    args = sys.argv[1:]
+    with open(PATH + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(PATH) as f:
+            sim = json.load(f)
+        with open(PATH + ".log", "a") as f:
+            f.write(json.dumps(args) + "\n")
+        if sim["garbage"]:
+            print("Segmentation fault? {\"a\": [")
+            sys.exit(0)
+        words, flags = [], {}
+        while args:
+            word = args.pop(0)
+            if word in ("--json", "--yes"):
+                continue
+            if word.startswith("--"):
+                flags[word[2:]] = args.pop(0)
+            else:
+                words.append(word)
+        flags.pop("state-dir"); flags.pop("guard-path")
+        command = " ".join(words)
+        if command == "info":
+            out({"codename": sim["codename"], "cpuid": {"brand": "AMD Ryzen 9 7950X 16-Core Processor"}, "topology": {
+                "ccd_count": 2, "physical_cores": 16, "logical_cpus": 32, "cores": [
+                    {"index": c["core_index"], "ccd": c["ccd"], "ccx": 0, "core_in_ccd": c["core_in_ccd"], "linux_cpus": c["linux_cpus"]}
+                    for c in cores(sim)]}})
+        if command == "telemetry":
+            out(telemetry(sim))
+        if command == "co get":
+            out({"codename": "raphael", "cores": cores(sim), "igpu": 0})
+        if command == "pbo get":
+            t = telemetry(dict(sim, telemetry="ok"))
+            out({"codename": "raphael", "active_limits": {k: t[k.replace("_", "_limit_")] for k in ("ppt_w", "tdc_a", "edc_a", "tctl_c")},
+                 "status": {"scalar": float(sim["scalar"]), "fmax_mhz": sim["fmax"], "core_perf_scores": [[i, 16 - i] for i in range(16)]}})
+        if command in ("pbo set", "co set"):
+            if command == "pbo set":
+                pbo_set(sim, {k: int(v) for k, v in flags.items()})
+            else:
+                co_set(sim, [tuple(map(int, p.split("="))) for p in flags["core"].split(",")])
+            with open(PATH + ".new", "w") as f:
+                json.dump(sim, f)
+            os.replace(PATH + ".new", PATH)
+            out({"action": command, "dry_run": False, "applied": True, "rolled_back": False, "confirmed": None, "operations": []})
+    if command == "test":
+        test(sim, int(flags["cores"]), int(flags["duration"].rstrip("s")), flags["workload"])
+    print("error: unrecognized subcommand", file=sys.stderr)
+    sys.exit(2)
+
+
+main()

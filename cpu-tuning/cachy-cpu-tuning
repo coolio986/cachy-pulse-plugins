@@ -1,0 +1,1241 @@
+#!/usr/bin/python3 -I
+"""CPU tuning for AMD Ryzen 7000 desktop processors. PROTOCOL.md describes what it promises and how to talk to it.
+
+"cachy-cpu-tuning daemon" runs as root and is the only part that changes settings, through the plugin's own zensmu.
+Every other command, the page in Cachy Pulse and the MCP server talk to it over a Unix socket.
+"""
+import collections, glob, json, os, re, signal, socket, struct, subprocess, sys, time
+
+ENV = os.environ.get
+ZENSMU = ENV("TUNING_ZENSMU", "/usr/local/lib/cachy-cpu-tuning/zensmu")
+SOCKET = ENV("TUNING_SOCKET", "/run/cachy-cpu-tuning/socket")
+RUN = ENV("TUNING_RUN", "/run/cachy-cpu-tuning")          # forgotten when the PC restarts, like the settings
+STATE = ENV("TUNING_STATE", "/var/lib/cachy-cpu-tuning")
+# For the tests: another root directory for /sys, /proc and /dev, another "root" user, and a faster clock
+ROOT = ENV("TUNING_ROOT", "")
+ADMIN = int(ENV("TUNING_ADMIN_UID", "0"))
+SPEED = float(ENV("TUNING_SPEED", "1"))
+USER = int(ENV("TUNING_UID", "0"))
+
+DRIVER = "0.4.2"                       # the only ryzen_smu version that is used
+TICK, RETRY, SLOW = 1, 10, 60          # seconds: live data, trying again what failed, settings read back
+OVER, HOT, DARK, SETTLE = 2, 3, 5, 60  # °C over the limit, for how long; readings missing; a boot profile proves itself
+TESTED = 600                           # seconds a core must pass before a profile may be used at boot
+FMAX_STEP = 200                        # zensmu refuses to raise the clock limit by more than this at once
+WORKLOADS = ("mixed", "integer", "fp", "cache", "memory", "transient")
+
+# What zensmu accepts without --allow-extreme (crates/zensmu-core/src/safety/bounds), which is never passed
+BOUNDS = {"ppt": (10, 230), "tdc": (10, 180), "edc": (10, 240), "tctl": (40, 95), "scalar": (1, 4),
+          "fmax": (2000, 6200), "co": (-35, 50)}
+LOWEST = {"ppt": 45, "tdc": 40, "edc": 40, "tctl": 60, "scalar": 1, "fmax": 4000, "co": -30}
+UNITS = {"ppt": "W", "tdc": "A", "edc": "A", "tctl": "°C", "scalar": "", "fmax": "MHz", "co": ""}
+NAMES = {"ppt": "power limit", "tdc": "sustained current limit", "edc": "peak current limit", "tctl": "temperature limit",
+         "scalar": "PBO scalar", "fmax": "clock limit", "co": "Curve Optimizer"}
+LIMITS = [k for k in BOUNDS if k != "co"]
+
+# Everything of zensmu that can be run. It has commands that write BIOS settings; they must never get in here.
+COMMANDS = {("info",): (), ("telemetry",): (), ("status",): (), ("co", "get"): (), ("pbo", "get"): (),
+            ("co", "set"): ("core",), ("pbo", "set"): tuple(LIMITS), ("test",): ("cores", "duration", "workload")}
+
+
+class Refused(Exception):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+class Broken(Exception):
+    """zensmu or the driver did not do what was asked."""
+
+
+def now():
+    return time.monotonic() * SPEED
+
+
+def awake():
+    """Like now(), and it goes on while the PC sleeps."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) * SPEED
+
+
+def read(path):
+    with open(ROOT + path) as f:
+        return f.read().strip()
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            value = json.load(f)
+        if isinstance(value, dict):
+            return value
+        raise ValueError("not an object")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        print(f"ignoring {path}: {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def save(path, value):
+    """Returns when the file is safely on disk."""
+    with open(path + ".new", "w") as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+    sync(path)
+
+
+def forget(path):
+    if os.path.exists(path):
+        os.unlink(path)
+        sync(path)
+
+
+def sync(path):
+    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# ---- zensmu ----
+
+def spawn(words, options):
+    """The only place that starts a program."""
+    if words not in COMMANDS:
+        raise Broken(f"zensmu {' '.join(words)} is not allowed")
+    args = []
+    for name, value in options.items():
+        if name not in COMMANDS[words] or not re.fullmatch(r"[0-9a-z][0-9a-z=,-]*", str(value)):
+            raise Broken(f"option {name} {value} is not allowed")
+        args += ["--" + name, str(value)]
+    try:
+        return subprocess.Popen([ZENSMU, "--json", "--yes", "--state-dir", RUN + "/zensmu", "--guard-path", RUN + "/zensmu/guard",
+                                 *words, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise Broken(f"zensmu cannot be started: {e.strerror}")
+
+
+def parse(data):
+    """The first JSON object in the output, or None. A failed test prints its report and then an error."""
+    text = data.decode(errors="replace").strip()
+    try:
+        value = json.JSONDecoder().raw_decode(text)[0]
+        return value if isinstance(value, dict) else None
+    except ValueError:
+        return None
+
+
+def zensmu(*words, **options):
+    process = spawn(words, options)
+    tell_systemd("WATCHDOG=1")        # each call ends in time, a row of them may take longer
+    try:
+        out, err = process.communicate(timeout=2 if words == ("telemetry",) else 10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise Broken("zensmu did not answer in time")
+    answer = parse(out)
+    if process.returncode or answer is None or answer.get("ok") is False:
+        said = (answer or parse(err) or {}).get("error")
+        raise Broken(str(said) if said else f"zensmu {' '.join(words)} gave no usable answer")
+    return answer
+
+
+def copy(value):
+    return json.loads(json.dumps(value))
+
+
+def number(value):
+    """A finite number or None, whatever zensmu printed."""
+    good = isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e6
+    return value if good else None
+
+
+def whole(value):
+    """The SMU reports 175 W as 175.00002. A value that really has a fraction stays a float, and cannot be written back."""
+    value = number(value)
+    if value is None:
+        return None
+    return round(value) if abs(value - round(value)) <= 0.05 else round(value, 2)
+
+
+def rounded(value, digits):
+    value = number(value)
+    return None if value is None else round(value, digits) if digits else round(value)
+
+
+def part(value, key):
+    value = value.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def read_settings():
+    """What the processor uses now. Returns it and the ranking of the cores."""
+    pbo, co = zensmu("pbo", "get"), zensmu("co", "get")
+    active, status = part(pbo, "active_limits"), part(pbo, "status")
+    values = {"ppt": active.get("ppt_w"), "tdc": active.get("tdc_a"), "edc": active.get("edc_a"),
+              "tctl": active.get("tctl_c"), "scalar": status.get("scalar"), "fmax": status.get("fmax_mhz")}
+    settings = {k: whole(v) for k, v in values.items()}
+    try:
+        settings["co"] = {str(int(c["core_index"])): whole(c["margin"]) for c in co["cores"]}
+        ranks = {int(core): int(rank) for core, rank in status.get("core_perf_scores") or []}
+    except (KeyError, TypeError, ValueError):
+        raise Broken("zensmu gave no usable answer")
+    if not settings["co"]:
+        raise Broken("zensmu reported no cores")
+    return settings, ranks
+
+
+# ---- What the kernel itself knows ----
+
+def driver_problem():
+    """Why the driver cannot be used, or None."""
+    try:
+        version = read("/sys/kernel/ryzen_smu_drv/drv_version")
+    except (OSError, ValueError):
+        return "This needs the ryzen_smu driver, which is not loaded."
+    if version != DRIVER:
+        return f"The loaded ryzen_smu driver is version {version[:20]}, and only {DRIVER} can be used."
+    if not os.path.exists(ROOT + "/dev/ryzen_smu"):
+        return "The ryzen_smu driver does not offer /dev/ryzen_smu."
+    if not os.access(ZENSMU, os.X_OK):
+        return "The plugin's own zensmu is missing. Run the plugin's setup again."
+    return None
+
+
+def processor():
+    """Name, and whether it is a Ryzen 7000 desktop model (Raphael)."""
+    info = {}
+    try:
+        for line in read("/proc/cpuinfo").split("\n\n")[0].splitlines():
+            key, _, value = line.partition(":")
+            info[key.strip()] = value.strip()
+    except (OSError, ValueError):
+        pass
+    return info.get("model name", "Unknown processor"), (info.get("vendor_id"), info.get("cpu family"), info.get("model")) == ("AuthenticAMD", "25", "97")
+
+
+def kernel_cores():
+    cores, caches = {}, []
+    for path in glob.glob(ROOT + "/sys/devices/system/cpu/cpu[0-9]*"):
+        cpu = int(path.rsplit("cpu", 1)[1])
+        base = f"/sys/devices/system/cpu/cpu{cpu}"
+        try:
+            cpus = []
+            for piece in read(base + "/topology/thread_siblings_list").split(","):
+                first, _, last = piece.partition("-")
+                cpus += range(int(first), int(last or first) + 1)
+        except (OSError, ValueError):
+            cpus = [cpu]
+        try:
+            cache = int(read(base + "/cache/index3/id"))
+        except (OSError, ValueError):
+            cache = 0
+        cores[min(cpus)] = (cpus, cache)
+        caches.append(cache)
+    order = sorted(set(caches))
+    return [{"core": i, "ccd": order.index(cache), "cpus": cpus} for i, (cpus, cache) in enumerate(v for _, v in sorted(cores.items()))]
+
+
+def clock(cpus):
+    found = []
+    for cpu in cpus:
+        try:
+            found.append(int(read(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")) // 1000)
+        except (OSError, ValueError):
+            pass
+    return max(found, default=None)
+
+
+def kernel_live():
+    live = dict.fromkeys(("ppt_w", "tdc_a", "edc_a", "temp_c", "soc_v", "fclk_mhz", "mclk_mhz"))
+    live["ccd_temps_c"] = []
+    for path in sorted(glob.glob(ROOT + "/sys/class/hwmon/hwmon*")):
+        path = path[len(ROOT):]
+        try:
+            if read(path + "/name") != "k10temp":
+                continue
+            for n in range(1, 13):
+                if not os.path.exists(f"{ROOT}{path}/temp{n}_input"):
+                    continue
+                label, value = read(f"{path}/temp{n}_label"), round(int(read(f"{path}/temp{n}_input")) / 1000, 1)
+                if label == "Tctl":
+                    live["temp_c"] = value
+                elif label.startswith("Tccd"):
+                    live["ccd_temps_c"].append(value)
+        except (OSError, ValueError):
+            pass
+    return live
+
+
+# ---- Requests ----
+
+def integer(low, high, code="bad_request"):
+    def check(value, what):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise Refused("bad_request", f"{what} must be a whole number.")
+        if not low <= value <= high:
+            raise Refused(code, f"{what} must be from {low} to {high}.")
+        return value
+    return check
+
+
+def text(low, high):
+    def check(value, what):
+        if not isinstance(value, str) or not low <= len(value) <= high or low and value != value.strip() or not all(c.isprintable() or c == "\n" and high > 40 for c in value):
+            raise Refused("bad_request", f"{what} must be plain text of {low} to {high} characters.")
+        return value
+    return check
+
+
+def optional(check):
+    return lambda value, what: None if value is None else check(value, what)
+
+
+def workload(value, what):
+    if value not in WORKLOADS:
+        raise Refused("bad_request", f"{what} must be one of {', '.join(WORKLOADS)}.")
+    return value
+
+
+def core_list(value, what):
+    if not isinstance(value, list) or not value or any(isinstance(c, bool) or not isinstance(c, int) for c in value) or len(set(value)) != len(value):
+        raise Refused("bad_request", f"{what} must be a list of different core numbers.")
+    return value
+
+
+def settings_shape(value, what):
+    if not isinstance(value, dict) or not value:
+        raise Refused("bad_request", f"{what} must hold at least one setting.")
+    clean = {}
+    for key, v in value.items():
+        if key not in BOUNDS:
+            raise Refused("bad_request", f"There is no setting {key[:40]!r}.")
+        if key != "co":
+            clean[key] = integer(-10**6, 10**6, "limit")(v, key)
+            continue
+        if not isinstance(v, dict) or not v:
+            raise Refused("bad_request", "co must hold a value for at least one core.")
+        for core, margin in v.items():
+            if not re.fullmatch(r"0|[1-9][0-9]{0,2}", core):
+                raise Refused("bad_request", f"There is no core {core[:40]!r}.")
+            clean.setdefault("co", {})[core] = integer(-10**6, 10**6, "limit")(margin, f"co of core {core}")
+    return clean
+
+
+def limits_shape(value, what):
+    if not isinstance(value, dict) or not value:
+        raise Refused("bad_request", f"{what} must hold at least one limit.")
+    clean = {}
+    for key, pair in value.items():
+        if key not in BOUNDS:
+            raise Refused("bad_request", f"There is no setting {key[:40]!r}.")
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise Refused("bad_request", f"The limit of {key} must be [lowest, highest].")
+        clean[key] = [integer(*BOUNDS[key], "limit")(v, f"The limit of {key}") for v in pair]
+        if clean[key][0] > clean[key][1]:
+            raise Refused("bad_request", f"The lowest {key} is above the highest.")
+    return clean
+
+
+NEEDED = object()
+# Operation: (who may act, or None for reading; {field: (check, default)})
+OPS = {
+    "status": (None, {}),
+    "telemetry": (None, {"seconds": (integer(1, 600), 60)}),
+    "history": (None, {"limit": (integer(1, 500), 50)}),
+    "profiles": (None, {}),
+    "try": ("ai", {"settings": (settings_shape, NEEDED), "seconds": (integer(10, 600), 60), "note": (text(0, 1000), "")}),
+    "keep": ("user", {"id": (text(1, 20), NEEDED)}),
+    "revert": ("ai", {}),
+    "test": ("ai", {"cores": (core_list, NEEDED), "seconds": (integer(5, 3600), 30), "workload": (workload, "mixed")}),
+    "stop_test": ("ai", {}),
+    "save_profile": ("ai", {"name": (text(1, 40), NEEDED), "settings": (settings_shape, NEEDED), "note": (text(0, 1000), "")}),
+    "delete_profile": ("user", {"name": (text(1, 40), NEEDED)}),
+    "allow_ai": ("user", {"minutes": (integer(0, 480), NEEDED)}),
+    "dismiss_notice": ("user", {}),
+    "set_limits": ("root", {"limits": (limits_shape, NEEDED)}),
+    "set_boot_profile": ("root", {"name": (optional(text(1, 40)), NEEDED)}),
+}
+
+
+def describe(settings):
+    parts = [f"{NAMES[k]} {v} {UNITS[k]}".strip() for k, v in settings.items() if k != "co"]
+    co = settings.get("co")
+    if co:
+        values = sorted(set(co.values()))
+        parts.append(f"Curve Optimizer {values[0]}" + (f" to {values[-1]}" if len(values) > 1 else "") + f" on {len(co)} core{'s' * (len(co) > 1)}")
+    return ", ".join(parts)
+
+
+# ---- The service ----
+
+class Service:
+    def __init__(self):
+        self.boot = read("/proc/sys/kernel/random/boot_id")
+        self.name, self.supported = processor()
+        self.ready, self.reason = False, "Starting."  # ready: the driver and zensmu answer as expected
+        self.retry_at = self.slow_at = self.again_at = 0
+        self.cores, self.ranks = kernel_cores(), {}
+        self.current = self.live = self.error = None
+        self.live_at = now()
+        self.hot_since = self.settle_at = None
+        self.samples = collections.deque(maxlen=600)
+        self.test = self.process = None
+        self.deadline = 0             # of the trial
+        self.ai_until = 0
+        self.stuck = None             # what could not be undone
+        self.asleep = awake() - now()
+
+        self.config = {"limits": {}, "profiles": {}, "boot_profile": None, "notice": None, **(load(STATE + "/config.json") or {})}
+        self.results = load(STATE + "/tests.json") or {}
+        self.events = (load(STATE + "/history.json") or {}).get("events", [])
+        self.run = load(RUN + "/state.json")
+        if not self.run or self.run.get("boot") != self.boot:
+            self.run = {"boot": self.boot, "baseline": None, "next": 1, "trial": None, "undo": None, "boot_done": False}
+            # The baseline is on disk too. Without the rest nobody knows what was tried, so it is restored.
+            old = load(STATE + "/baseline.json")
+            if old and old.get("boot") == self.boot:
+                self.run.update(baseline=old["settings"], undo={"to": old["settings"], "touched": []}, boot_done=True)
+        self.after_freeze()
+
+    # -- Files --
+
+    def journal(self):
+        save(RUN + "/state.json", self.run)
+
+    def keep_config(self):
+        save(STATE + "/config.json", self.config)
+
+    def record(self, actor, kind, what, settings=None):
+        self.events = [{"time": int(time.time()), "actor": actor, "kind": kind, "text": what, "settings": settings}] + self.events[:299]
+        print(what, file=sys.stderr, flush=True)
+        try:
+            save(STATE + "/history.json", {"events": self.events})
+        except OSError as e:          # must not stand in the way of undoing something
+            print(f"history not saved: {e}", file=sys.stderr, flush=True)
+
+    def notify(self, what):
+        self.config["notice"] = what
+        try:
+            self.keep_config()
+        except OSError as e:
+            print(f"notice not saved: {e}", file=sys.stderr, flush=True)
+
+    # -- Starting --
+
+    def after_freeze(self):
+        """Marks that an earlier run left on disk. A mark from another boot means that the PC did not get past it."""
+        said = []
+        mark = load(STATE + "/testing.json")
+        if mark and {"boot", "core", "co", "seconds", "time"} <= set(mark):
+            if mark["boot"] != self.boot:
+                self.result(mark["core"], "froze", mark["co"], mark["seconds"], mark["time"])
+                said.append(f"The PC froze or lost power while core {mark['core']} was tested at Curve Optimizer {mark['co']}.")
+                self.record("service", "test", said[-1])
+            else:
+                self.record("service", "test", f"The test of core {mark['core']} was cut short because the service stopped.")
+            forget(STATE + "/testing.json")
+        mark = load(STATE + "/booting.json")
+        if mark and {"boot", "name"} <= set(mark):
+            if mark["boot"] != self.boot:
+                self.config["boot_profile"] = None
+                said.append(f"The PC did not stay up for {SETTLE} seconds after the boot profile {mark['name']} was applied, so it was left out and turned off.")
+                self.record("service", "boot", said[-1])
+                self.keep_config()
+                forget(STATE + "/booting.json")
+            else:
+                self.settle_at = now() + SETTLE
+        if said:
+            self.notify(" ".join(said))
+
+    def connect(self):
+        """Tries to get hold of the processor, and says in self.reason why not."""
+        try:
+            if not self.supported:
+                raise Broken("Only Ryzen 7000 desktop processors can be tuned.")
+            if driver_problem():
+                raise Broken(driver_problem())
+            info = zensmu("info")
+            if info.get("codename") != "raphael":
+                raise Broken("Only Ryzen 7000 desktop processors can be tuned.")
+            try:
+                cores = [{"core": int(c["index"]), "ccd": int(c["ccd"]), "cpus": [int(n) for n in c["linux_cpus"]]}
+                         for c in info["topology"]["cores"]]
+            except (KeyError, TypeError, ValueError):
+                raise Broken("The plugin's zensmu does not answer as expected.")
+            live = self.telemetry()
+            self.current, self.ranks = read_settings()
+            if {str(c["core"]) for c in cores} != set(self.current["co"]):
+                raise Broken("The plugin's zensmu does not answer as expected.")
+            if not self.run["baseline"]:
+                save(STATE + "/baseline.json", {"boot": self.boot, "settings": self.current})
+                self.run["baseline"] = copy(self.current)
+                self.journal()
+        except (Broken, OSError) as e:
+            self.reason, self.retry_at = str(e), now() + RETRY
+            if self.run["undo"]:
+                self.stuck = f"Earlier settings could not be restored: {e} Restarting the PC restores the BIOS settings."
+            return
+        self.cores, self.live, self.live_at = cores, live, now()
+        self.ready, self.reason, self.stuck, self.slow_at = True, None, None, now() + SLOW
+        if self.run["undo"]:
+            trial = self.run["trial"]
+            self.undo("The service stopped during a trial, so the settings from before it are back." if trial
+                      else "The service stopped while it changed settings, so the earlier ones are back.", notice=True)
+        if not self.run["boot_done"]:
+            self.apply_boot_profile()
+
+    def apply_boot_profile(self):
+        self.run["boot_done"] = True
+        self.journal()
+        name = self.config["boot_profile"]
+        if name is None:
+            return
+        try:
+            profile = self.config["profiles"].get(name) or self.builtin().get(name)
+            if not profile or profile["draft"] or not self.tested(profile["settings"]):
+                raise Refused("limit", "It has not passed the tests any more.")
+            settings = self.check(profile["settings"])
+            save(STATE + "/booting.json", {"boot": self.boot, "name": name})
+            self.settle_at = now() + SETTLE
+            self.change(settings)
+            self.run["undo"] = None
+            self.journal()
+            self.record("service", "boot", f"Applied the boot profile {name}.", settings)
+        except (Refused, Broken, OSError) as e:
+            self.config["boot_profile"] = None
+            self.settle_at = None
+            what = f"The boot profile {name} was left out and turned off. {e}"
+            self.record("service", "boot", what)
+            self.notify(what)
+            forget(STATE + "/booting.json")
+
+    # -- What may be set --
+
+    def control(self, key):
+        base = (self.run["baseline"] or {}).get(key)
+        values = list(base.values()) if key == "co" and base else [base]
+        low, high = BOUNDS[key]
+        reason = None
+        if not self.ready:
+            reason = self.reason
+        elif None in values:
+            reason = "The BIOS value cannot be read, so it could not be restored."
+        elif any(not isinstance(v, int) for v in values):
+            reason = "The BIOS value is not a whole number, so it could not be restored exactly."
+        elif min(values) < low or max(values) > high:
+            worst = max(values) if max(values) > high else min(values)
+            reason = (f"The BIOS set {worst} {UNITS[key]}".strip() + f", and only {low} to {high} can be written safely, "
+                      "so a change could only be undone by a restart.")
+        if reason:
+            return {"min": None, "max": None, "writable": False, "reason": reason, "unit": UNITS[key]}
+        least, most = self.config["limits"].get(key) or (min(LOWEST[key], *values), max(0, *values) if key == "co" else values[0])
+        return {"min": least, "max": most, "writable": True, "reason": None, "unit": UNITS[key]}
+
+    def check(self, settings):
+        """Refuses what is outside the limits. A baseline value is always fine: that is how the PC started."""
+        base = self.run["baseline"]
+        if not self.ready or not base:
+            raise Refused("hardware", self.reason or "The processor cannot be read.")
+        for key, value in settings.items():
+            control = self.control(key)
+            for core, v in value.items() if key == "co" else [(None, value)]:
+                if core is not None and core not in base["co"]:
+                    raise Refused("bad_request", f"There is no core {core}.")
+                if v == (base[key] if core is None else base["co"][core]):
+                    continue
+                if not control["writable"]:
+                    raise Refused("limit", f"The {NAMES[key]} cannot be changed. {control['reason']}")
+                if not control["min"] <= v <= control["max"]:
+                    where = f" of core {core}" if core is not None else ""
+                    raise Refused("limit", f"The {NAMES[key]}{where} must be from {control['min']} to {control['max']} {UNITS[key]}".strip() + ".")
+        return settings
+
+    def builtin(self):
+        base = self.run["baseline"]
+        if not base:
+            return {}
+        def make(note, settings):
+            settings = {k: v for k, v in settings.items() if v is not None}
+            return {"draft": False, "actor": "user", "note": note, "settings": settings}
+        return {"BIOS": make("What the BIOS set.", base),
+                "Stock curve": make("Every core without undervolting, the rest as the BIOS set it.", {**base, "co": dict.fromkeys(base["co"], 0)}),
+                "Eco": make("Much less heat for a little less speed.", {"ppt": min(88, base["ppt"] or 88)})}
+
+    def tested(self, settings):
+        base = self.run["baseline"]
+        if not base:
+            return False
+        margins = {**base["co"], **settings.get("co", {})}
+        return all(self.results.get(core, {}).get("passed", {}).get(str(co), 0) >= TESTED for core, co in margins.items())
+
+    # -- Changing settings --
+
+    def telemetry(self):
+        problem = driver_problem()    # zensmu would try to load a missing driver
+        if problem:
+            raise Broken(problem)
+        t = zensmu("telemetry")
+        temp = number(t.get("tctl_value_c"))
+        if temp is None or not 0 < temp < 150:
+            raise Broken("The CPU temperature cannot be read.")
+        ccds = part(t, "ccd_temps_c")
+        if self.current:
+            for key, name in (("ppt", "ppt_limit_w"), ("tdc", "tdc_limit_a"), ("edc", "edc_limit_a"), ("tctl", "tctl_limit_c")):
+                if number(t.get(name)) is not None:
+                    self.current[key] = whole(t[name])
+        return {"ppt_w": rounded(t.get("ppt_value_w"), 1), "tdc_a": rounded(t.get("tdc_value_a"), 1), "edc_a": rounded(t.get("edc_value_a"), 1),
+                "temp_c": round(temp, 1), "ccd_temps_c": [rounded(ccds[k], 1) for k in sorted(ccds)],
+                "soc_v": rounded(t.get("vddcr_soc_v"), 3), "fclk_mhz": rounded(t.get("fclk_mhz"), 0), "mclk_mhz": rounded(t.get("mclk_mhz"), 0)}
+
+    def write(self, to, touched, single=False):
+        """Sends what differs from now, and what was touched even if it seems right. Returns what went wrong."""
+        have = self.current or {}
+        wrong = []
+
+        def send(*words, **options):
+            try:
+                zensmu(*words, **options)
+            except Broken as e:
+                wrong.append(str(e))
+        keys = [k for k in LIMITS if k in to and self.control(k)["writable"] and (k in touched or have.get(k) != to[k])]
+        rest = [k for k in keys if k != "fmax"]
+        for group in [[k] for k in rest] if single else [rest] if rest else []:
+            send("pbo", "set", **{k: to[k] for k in group})
+        if "fmax" in keys:
+            at = have.get("fmax") or BOUNDS["fmax"][0]
+            while to["fmax"] - at > FMAX_STEP:
+                at += FMAX_STEP
+                send("pbo", "set", fmax=at)
+            send("pbo", "set", fmax=to["fmax"])
+        if self.control("co")["writable"]:
+            pairs = [f"{c}={v}" for c, v in to.get("co", {}).items() if "co" in touched or have.get("co", {}).get(c) != v]
+            for group in [[p] for p in pairs] if single else [pairs] if pairs else []:
+                send("co", "set", core=",".join(group))
+        return wrong
+
+    def differs(self, to):
+        """Reads everything back. Returns what is not as it should be, or None."""
+        problem = None
+        for _ in range(3):
+            try:
+                self.current, self.ranks = read_settings()
+                off = [NAMES[k] for k in BOUNDS if k in to and self.control(k)["writable"] and self.current[k] != to[k]]
+                if not off:
+                    return None
+                problem = f"The {' and the '.join(off)} did not take the new value."
+            except Broken as e:
+                problem = str(e)
+            time.sleep(0.05)
+        return problem
+
+    def change(self, settings):
+        """Brings settings into effect. What to go back to is written down first, and stays there for the caller."""
+        self.current, self.ranks = read_settings()
+        before = copy(self.current)
+        for key in settings:
+            values = before["co"].values() if key == "co" else [before[key]]
+            if self.control(key)["writable"] and any(not isinstance(v, int) or not BOUNDS[key][0] <= v <= BOUNDS[key][1] for v in values):
+                raise Broken(f"Another program set the {NAMES[key]} to a value that could not be restored.")
+        to = {**before, **settings, "co": {**before["co"], **settings.get("co", {})}}
+        # A control that cannot be written keeps what it has
+        self.plan(before, list(settings))
+        wrong = self.write(to, [])
+        problem = self.differs(to)
+        if wrong or problem:
+            problem = wrong[0] if wrong else problem
+            if self.undo(f"New settings were refused, so the earlier ones are back. {problem}", kind="error"):
+                raise Broken(f"The settings were not accepted, and the earlier ones are back. {problem}")
+            raise Broken(self.stuck)
+
+    def plan(self, to, touched):
+        """Writes down what to restore. Nothing may be changed if that fails."""
+        self.run["undo"] = {"to": to, "touched": touched}
+        try:
+            self.journal()
+        except OSError:
+            self.run["undo"] = None
+            raise
+
+    def undo(self, why, actor="service", kind="revert", notice=False):
+        """Ends a test and a trial, and restores what was before. False if that did not work."""
+        self.end_test()
+        self.run["trial"] = self.hot_since = None
+        plan = self.run["undo"]
+        if not plan:
+            return True
+        problem = self.reason
+        for single in (False, True) if self.ready else ():
+            try:
+                self.current, self.ranks = read_settings()
+            except Broken:
+                pass
+            wrong = self.write(plan["to"], plan["touched"], single)
+            problem = self.differs(plan["to"])
+            if not problem:
+                break
+            problem = wrong[0] if wrong else problem
+        if problem:
+            first = not self.stuck
+            self.stuck = f"Earlier settings could not be restored: {problem} Restarting the PC restores the BIOS settings."
+            self.again_at = now() + RETRY
+            if first:
+                self.record("service", "error", self.stuck)
+        else:
+            self.stuck = self.run["undo"] = None
+            self.record(actor, kind, why, plan["to"])
+            if notice:
+                self.notify(why)
+        try:
+            self.journal()
+        except OSError as e:          # the next start then undoes it once more, which does no harm
+            print(f"state not saved: {e}", file=sys.stderr, flush=True)
+        return not problem
+
+    # -- Testing --
+
+    def result(self, core, result, co, seconds, when=None):
+        entry = self.results.setdefault(str(core), {"passed": {}})
+        entry["latest"] = {"result": result, "co": co, "seconds": seconds, "time": when or int(time.time())}
+        if result == "passed":
+            entry["passed"][str(co)] = max(seconds, entry["passed"].get(str(co), 0))
+        else:                         # and what is lower than a bad margin is bad too
+            entry["passed"] = {c: s for c, s in entry["passed"].items() if int(c) > co}
+        save(STATE + "/tests.json", self.results)
+
+    def next_core(self):
+        test = self.test
+        core = test["core"] = test["cores"][len(test["done"])]
+        co = self.current["co"][str(core)]
+        save(STATE + "/testing.json", {"boot": self.boot, "core": core, "co": co, "seconds": test["seconds"], "time": int(time.time())})
+        test["co"], test["started"] = co, now()
+        self.process = spawn(("test",), {"cores": core, "duration": f"{test['seconds']}s", "workload": test["workload"]})
+
+    def end_test(self):
+        if not self.test:
+            return
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                try:
+                    self.process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.test = self.process = None
+        if self.run["trial"]:
+            self.deadline = now() + self.run["trial"]["total_s"]
+        try:
+            forget(STATE + "/testing.json")
+        except OSError as e:
+            print(f"test mark not removed: {e}", file=sys.stderr, flush=True)
+
+    def watch_test(self):
+        test = self.test
+        late = now() - test["started"] > test["seconds"] + 30
+        if self.process.poll() is None and not late:
+            return
+        failed = broken = None
+        if late:
+            failed = "the test did not end"
+        else:
+            out, err = self.process.communicate()
+            report, code = parse(out) or {}, self.process.returncode
+            rows = [r for r in report.get("results") or [] if isinstance(r, dict) and r.get("core_index") == test["core"]]
+            if code < 0:
+                failed = f"the test program died from signal {-code}"
+            elif any(str(r.get("status")).startswith("failed") for r in rows) or report.get("failed_cores"):
+                failed = str((rows or [{}])[0].get("error") or "the core made errors")
+            elif code or report.get("passed") is not True or not rows or any(r.get("status") != "passed" for r in rows):
+                broken = str(report.get("error") or (parse(err) or {}).get("error") or "zensmu gave no usable answer")
+        try:
+            if not failed and not broken:
+                self.result(test["core"], "passed", test["co"], test["seconds"])
+                test["done"].append(test["core"])
+                if len(test["done"]) < len(test["cores"]):
+                    return self.next_core()
+                self.record(test["actor"], "test", f"Core{'s' * (len(test['cores']) > 1)} {', '.join(map(str, test['cores']))} passed {test['seconds']} s of {test['workload']}.")
+                return self.end_test()
+            if failed:
+                self.result(test["core"], "failed", test["co"], test["seconds"])
+        except (Broken, OSError) as e:
+            broken = str(e)
+        what = (f"Core {test['core']} failed its test at Curve Optimizer {test['co']}: {failed}." if failed
+                else f"The test of core {test['core']} could not be run: {broken}")
+        self.record(test["actor"], "test", what)
+        self.fallback(what)
+
+    def fallback(self, what):
+        """Something is wrong: ends the test and the trial, if there are any, and tells the user."""
+        trial = self.run["trial"]
+        if not trial:
+            self.end_test()
+            self.notify(what)
+        elif not self.undo(f"{what} The trial was undone.", notice=True):
+            self.notify(what)
+
+    # -- Every second --
+
+    def tick(self):
+        slept = awake() - now()
+        if slept - self.asleep > 2 * SPEED:
+            self.resumed()
+        self.asleep = slept
+        if not self.ready and now() >= self.retry_at:
+            self.connect()
+        if self.ready:
+            try:
+                self.live, self.live_at, self.error = self.telemetry(), now(), None
+            except Broken as e:
+                self.error = str(e)
+        else:
+            self.live, self.live_at, self.error = kernel_live(), now(), None
+        for core in self.cores:
+            core["mhz"] = clock(core["cpus"])
+        clocks = [c["mhz"] for c in self.cores]
+        known = [m for m in clocks if m is not None]
+        if not self.error:
+            self.samples.append({"t": round(time.time(), 1), **{k: self.live[k] for k in ("ppt_w", "tdc_a", "edc_a", "temp_c")},
+                                 "mhz_max": max(known, default=None), "mhz_avg": round(sum(known) / len(known)) if known else None, "mhz": clocks})
+        if self.ready:
+            self.guard()
+
+    def guard(self):
+        t, trial = now(), self.run["trial"]
+        if self.settle_at is not None and t >= self.settle_at:
+            self.settle_at = None
+            forget(STATE + "/booting.json")
+        if self.error and t - self.live_at >= DARK:
+            if trial or self.test:
+                return self.fallback(f"The CPU could not be read for {DARK} seconds. {self.error}")
+            if not self.run["undo"] and driver_problem():
+                self.ready, self.reason, self.current = False, driver_problem(), None
+                return
+        limit = self.current["tctl"]
+        if self.error or limit is None or self.live["temp_c"] <= limit + OVER:
+            self.hot_since = self.hot_since if self.error else None
+        else:
+            self.hot_since = t if self.hot_since is None else self.hot_since
+            if t - self.hot_since >= HOT and (trial or self.test):
+                self.hot_since = None
+                return self.fallback(f"The CPU stayed more than {OVER} °C above its limit of {limit} °C.")
+        if self.test:
+            self.watch_test()
+        elif trial and t >= self.deadline:
+            self.undo("Nobody kept the trial in time, so the settings from before it are back.", notice=True)
+        elif self.stuck and t >= self.again_at:
+            self.undo("Earlier settings were restored after more than one attempt.", notice=True)
+        elif not self.error and t >= self.slow_at:
+            self.slow_at = t + SLOW
+            try:
+                self.current, self.ranks = read_settings()
+            except Broken as e:
+                print(e, file=sys.stderr, flush=True)
+
+    def resumed(self):
+        """Sleep puts the processor back to what the BIOS set."""
+        if not self.ready:
+            return
+        had = self.current
+        if self.run["trial"]:
+            self.undo("The PC slept during a trial, so the settings from before it are back.", notice=True)
+        elif self.test:
+            self.fallback("The test was stopped because the PC slept.")
+        else:
+            try:
+                self.current, self.ranks = read_settings()
+                if self.current != had:
+                    what = "The PC slept, which put the processor back to other settings. Apply yours again if you want them."
+                    self.record("service", "revert", what, self.current)
+                    self.notify(what)
+            except Broken as e:
+                print(e, file=sys.stderr, flush=True)
+
+    def finish(self):
+        """The service is stopping: nothing unconfirmed stays."""
+        self.end_test()
+        if self.ready and self.run["undo"]:
+            self.undo("The service was stopped, so the settings from before the trial are back.", notice=True)
+
+    # -- Answers --
+
+    def handle(self, message, peer):
+        if peer not in (ADMIN, USER):
+            raise Refused("denied", "Only the user who set up CPU tuning may use it.")
+        if not isinstance(message, dict):
+            raise Refused("bad_request", "A request must be a JSON object.")
+        op = message.get("op")
+        if not isinstance(op, str) or op not in OPS:
+            raise Refused("bad_request", "There is no such operation.")
+        who, fields = OPS[op]
+        actor = message.get("actor")
+        if actor not in ("user", "ai") and (who or "actor" in message):
+            raise Refused("bad_request", "actor must be user or ai.")
+        if who and actor == "ai":
+            if awake() >= self.ai_until:
+                raise Refused("ai_off", "The user has not allowed AI to change anything.")
+            if who != "ai":
+                raise Refused("denied", "Only the user may do this.")
+        if who == "root" and peer != ADMIN:
+            raise Refused("denied", "This needs an administrator.")
+        unknown = set(message) - set(fields) - {"op", "actor"}
+        if unknown:
+            raise Refused("bad_request", f"{op} has no field {sorted(unknown)[0][:40]!r}.")
+        values = {}
+        for name, (check, default) in fields.items():
+            if name not in message and default is NEEDED:
+                raise Refused("bad_request", f"{op} needs {name}.")
+            values[name] = check(message[name], name) if name in message else default
+        return getattr(self, "op_" + op)(**values, **({"actor": actor} if who else {}))
+
+    def able(self):
+        if not self.ready:
+            raise Refused("hardware", self.reason)
+        if self.stuck:
+            raise Refused("hardware", self.stuck)
+        if self.error:
+            raise Refused("hardware", f"The CPU cannot be read now. {self.error}")
+
+    def show_trial(self):
+        trial = self.run["trial"]
+        left = trial["total_s"] if self.test else max(0, round(self.deadline - now()))
+        return {**{k: trial[k] for k in ("id", "actor", "settings", "total_s", "note")}, "remaining_s": left}
+
+    def show_test(self):
+        test = self.test
+        left = test["seconds"] * (len(test["cores"]) - len(test["done"])) - (now() - test["started"])
+        return {**{k: test[k] for k in ("id", "actor", "cores", "done", "core", "seconds", "workload")}, "remaining_s": max(0, round(left))}
+
+    def op_status(self):
+        dead = self.error is not None and now() - self.live_at >= DARK
+        nothing = {**dict.fromkeys(LIMITS), "co": {}}
+        co = (self.current or nothing)["co"]
+        cores = []
+        for c in self.cores:
+            latest = self.results.get(str(c["core"]), {}).get("latest")
+            margin = co.get(str(c["core"]))
+            if latest:
+                latest = {**latest, "stale": margin is not None and margin != latest["co"]}
+            cores.append({**c, "mhz": c.get("mhz"), "rank": self.ranks.get(c["core"]), "co": margin, "test": latest})
+        left = self.ai_until - awake()
+        return {"cpu": self.name, "supported": self.supported,
+                "problem": self.stuck or (f"The CPU cannot be read. {self.error}" if dead else None),
+                "live": None if dead or not self.live else {**self.live, "age_s": round(now() - self.live_at, 1)},
+                "cores": cores, "current": self.current or nothing, "baseline": self.run["baseline"] or nothing,
+                "controls": {k: self.control(k) for k in BOUNDS},
+                "trial": self.show_trial() if self.run["trial"] else None, "test": self.show_test() if self.test else None,
+                "ai": {"allowed": left > 0, "expires_in_s": round(left) if left > 0 else None},
+                "boot_profile": self.config["boot_profile"], "notice": self.config["notice"]}
+
+    def op_telemetry(self, seconds):
+        since = time.time() - seconds
+        return {"samples": [s for s in self.samples if s["t"] >= since]}
+
+    def op_history(self, limit):
+        return {"events": self.events[:limit]}
+
+    def op_profiles(self):
+        return {"profiles": [{"name": name, "builtin": name not in self.config["profiles"], "tested": self.tested(p["settings"]), **p}
+                             for name, p in {**self.config["profiles"], **self.builtin()}.items()]}
+
+    def op_try(self, settings, seconds, note, actor):
+        self.able()
+        if self.run["trial"] or self.test:
+            raise Refused("busy", "A test is running." if self.test else "Another trial is running. Keep or undo it first.")
+        self.check(settings)
+        self.run["trial"] = {"id": str(self.run["next"]), "actor": actor, "settings": settings, "total_s": seconds, "note": note}
+        self.run["next"] += 1
+        try:
+            self.change(settings)     # saves the trial too, before the first write
+        except (Broken, OSError):
+            self.run["trial"] = None
+            raise
+        self.deadline, self.hot_since = now() + seconds, None
+        self.record(actor, "trial", f"Trying {describe(settings)} for {seconds} s.", settings)
+        return {"trial": self.show_trial()}
+
+    def op_keep(self, id, actor):
+        trial = self.run["trial"]
+        if not trial or trial["id"] != id:
+            raise Refused("not_found", "That trial is over.")
+        if self.test:
+            raise Refused("busy", "A test of this trial is running. Wait for it or stop it first.")
+        save(RUN + "/state.json", {**self.run, "trial": None, "undo": None})
+        self.run["trial"] = self.run["undo"] = None
+        self.record(actor, "keep", f"Kept {describe(trial['settings'])} until the PC restarts.", trial["settings"])
+        return {}
+
+    def op_revert(self, actor):
+        if self.run["undo"]:
+            if not self.undo("The trial was undone." if self.run["trial"] else "Earlier settings were restored.", actor):
+                raise Refused("hardware", self.stuck)
+            return {}
+        if self.test:
+            return self.op_stop_test(actor)
+        if actor == "ai":
+            raise Refused("denied", "There is no trial to undo, and only the user may restore the BIOS settings.")
+        base = self.run["baseline"]
+        if not base:
+            return {}                 # nothing was ever changed
+        self.able()
+        self.plan(base, [])
+        if not self.undo("The settings of the BIOS were restored.", actor):
+            raise Refused("hardware", self.stuck)
+        return {}
+
+    def op_test(self, cores, seconds, workload, actor):
+        self.able()
+        if self.test:
+            raise Refused("busy", "Another test is running.")
+        for core in cores:
+            if str(core) not in self.current["co"]:
+                raise Refused("bad_request", f"There is no core {core}.")
+        self.current, self.ranks = read_settings()
+        self.test = {"id": str(self.run["next"]), "actor": actor, "cores": cores, "done": [], "seconds": seconds, "workload": workload}
+        self.run["next"] += 1
+        try:
+            self.journal()
+            self.next_core()
+        except (Broken, OSError):
+            self.end_test()
+            raise
+        return {"test": self.show_test()}
+
+    def op_stop_test(self, actor):
+        if not self.test:
+            raise Refused("not_found", "No test is running.")
+        self.end_test()
+        self.record(actor, "test", "The test was stopped.")
+        return {}
+
+    def op_save_profile(self, name, settings, note, actor):
+        if name.lower() in ("bios", "stock curve", "eco"):
+            raise Refused("denied", "This name belongs to a built-in profile.")
+        old = self.config["profiles"].get(name)
+        if actor == "ai" and old and not old["draft"]:
+            raise Refused("denied", "AI cannot replace a profile that the user made.")
+        if not old and len(self.config["profiles"]) >= 100:
+            raise Refused("limit", "There are already 100 profiles.")
+        self.check(settings)
+        self.config["profiles"][name] = {"draft": actor == "ai", "actor": actor, "note": note, "settings": settings}
+        if name == self.config["boot_profile"] and settings != old["settings"]:
+            self.boot_profile_changed(name)
+        self.keep_config()
+        self.record(actor, "profile", f"Saved the {'draft' if actor == 'ai' else 'profile'} {name}.", settings)
+        return {}
+
+    def op_delete_profile(self, name, actor):
+        if name not in self.config["profiles"]:
+            raise Refused("denied", "Built-in profiles stay.") if name in self.builtin() else Refused("not_found", "There is no such profile.")
+        del self.config["profiles"][name]
+        if name == self.config["boot_profile"]:
+            self.boot_profile_changed(name)
+        self.keep_config()
+        self.record(actor, "profile", f"Deleted the profile {name}.")
+        return {}
+
+    def boot_profile_changed(self, name):
+        """An administrator chose the boot profile as it was, not what a user makes of it."""
+        self.config["boot_profile"] = None
+        self.config["notice"] = f"The profile {name} was changed, so it is no longer applied at boot."
+
+    def op_allow_ai(self, minutes, actor):
+        self.ai_until = awake() + minutes * 60 if minutes else 0
+        self.record(actor, "ai", f"AI may change settings for {minutes} minutes." if minutes else "AI may no longer change settings.")
+        if not minutes:
+            if self.run["trial"] and self.run["trial"]["actor"] == "ai":
+                if not self.undo("The trial by AI was undone.", actor):
+                    raise Refused("hardware", self.stuck)
+            elif self.test and self.test["actor"] == "ai":
+                self.end_test()
+                self.record(actor, "test", "The test by AI was stopped.")
+        return {}
+
+    def op_dismiss_notice(self, actor):
+        self.config["notice"] = None
+        self.keep_config()
+        return {}
+
+    def op_set_limits(self, limits, actor):
+        self.config["limits"].update(limits)
+        self.keep_config()
+        self.record(actor, "limits", "New limits: " + ", ".join(f"{NAMES[k]} {a} to {b} {UNITS[k]}".strip() for k, (a, b) in limits.items()) + ".")
+        return {}
+
+    def op_set_boot_profile(self, name, actor):
+        if name is not None:
+            profile = self.config["profiles"].get(name) or self.builtin().get(name)
+            if not profile:
+                raise Refused("not_found", "There is no such profile.")
+            if profile["draft"]:
+                raise Refused("denied", "A draft cannot be applied at boot. Save it as your own profile first.")
+            if not self.tested(profile["settings"]):
+                raise Refused("denied", f"Every core has to pass a test of {TESTED} s with this profile first.")
+            self.check(profile["settings"])
+        self.config["boot_profile"] = name
+        self.keep_config()
+        self.record(actor, "boot", f"The profile {name} is applied at boot." if name is not None else "No profile is applied at boot.")
+        return {}
+
+    def answer(self, data, peer):
+        try:
+            if len(data) > 65536 or not data.endswith(b"\n"):
+                raise Refused("bad_request", "A request is one line of at most 64 KiB.")
+            try:
+                message = json.loads(data)
+            except (ValueError, RecursionError):
+                raise Refused("bad_request", "The request is not JSON.")
+            return {"ok": True, **self.handle(message, peer)}
+        except Refused as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        except Broken as e:
+            return {"ok": False, "error": str(e), "code": "hardware"}
+        except OSError as e:
+            return {"ok": False, "error": f"The service could not save its state: {e.strerror}.", "code": "hardware"}
+
+
+def tell_systemd(what):
+    address = ENV("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + address[1:] if address[0] == "@" else address)
+            s.send(what.encode())
+
+
+def serve(client, service):
+    peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    data, until = b"", time.monotonic() + 1
+    while not data.endswith(b"\n") and len(data) <= 65536:
+        client.settimeout(max(0.001, until - time.monotonic()))
+        try:
+            part = client.recv(65536)
+        except socket.timeout:  # TimeoutError only since Python 3.10
+            break
+        if not part:
+            break
+        data += part
+    reply = json.dumps(service.answer(data, peer)).encode() + b"\n"
+    client.settimeout(1)
+    client.sendall(reply)
+    if not data.endswith(b"\n"):      # closing with data unread would take the answer away from the client
+        client.shutdown(socket.SHUT_WR)
+        until = time.monotonic() + 0.5
+        while time.monotonic() < until and client.recv(65536):
+            pass
+
+
+def daemon():
+    stopping = []
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stopping.append(1))
+    os.umask(0o022)
+    for directory in (RUN + "/zensmu", STATE):
+        os.makedirs(directory, exist_ok=True)
+    service = Service()
+    service.tick()                    # undoes what the last run left behind before anyone can ask for more
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o177)
+    server.bind(SOCKET)
+    os.umask(0o022)
+    if os.getuid() == 0:
+        os.chown(SOCKET, USER, -1)
+    server.listen(16)
+    said, due = None, 0
+    try:
+        while not stopping:
+            if now() >= due:
+                due = now() + TICK
+                service.tick()
+                tell_systemd("READY=1\nWATCHDOG=1")
+                state = service.stuck or service.error or service.reason
+                if state != said:
+                    print(state or "ready", file=sys.stderr, flush=True)
+                    said = state
+            server.settimeout(max(0.001, (due - now()) / SPEED))
+            try:
+                client, _ = server.accept()
+            except socket.timeout:  # TimeoutError only since Python 3.10
+                continue
+            with client:
+                try:
+                    serve(client, service)
+                except OSError:
+                    pass
+    finally:
+        service.finish()
+        os.unlink(SOCKET)
+
+
+# ---- Commands ----
+
+def ask(message):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(90)
+        try:
+            s.connect(SOCKET)
+            s.sendall(message.encode() + b"\n")
+            with s.makefile() as f:
+                return json.loads(f.readline())
+        except (OSError, ValueError) as e:
+            sys.exit(f"cannot reach the cachy-cpu-tuning service: {e}\nTry: systemctl status cachy-cpu-tuning")
+
+
+def show(s):
+    if not s["ok"]:
+        sys.exit(s["error"])
+    say = lambda value, unit="": "?" if value is None else f"{value} {unit}".strip()
+    print(s["cpu"])
+    if s["problem"]:
+        print("Problem: " + s["problem"])
+    if s["notice"]:
+        print("Notice: " + s["notice"])
+    if s["live"]:
+        print(f"Now: {say(s['live']['temp_c'], '°C')}, {say(s['live']['ppt_w'], 'W')}")
+    for key, c in s["controls"].items():
+        if key == "co":
+            continue
+        print(f"  {NAMES[key]:<24} {say(s['current'][key], UNITS[key]):<10} " +
+              (f"BIOS {s['baseline'][key]}, allowed {c['min']} to {c['max']}" if c["writable"] else c["reason"]))
+    if not s["controls"]["co"]["writable"]:
+        print(f"  {NAMES['co']:<24} {s['controls']['co']['reason']}")
+    for c in s["cores"]:
+        t = c["test"]
+        print(f"  core {c['core']:<2} {say(c['mhz'], 'MHz'):>9}  curve {say(c['co']):>3}" +
+              (f"  {t['result']} {t['seconds']} s at {t['co']}" + (", margin changed since" if t["stale"] else "") if t else ""))
+    if s["trial"]:
+        print(f"Trial {s['trial']['id']}: {describe(s['trial']['settings'])}, {s['trial']['remaining_s']} s left")
+    if s["test"]:
+        print(f"Testing core {s['test']['core']}, {s['test']['remaining_s']} s left")
+    print("AI may change settings" if s["ai"]["allowed"] else "AI may only look")
+    print("At boot: " + (s["boot_profile"] or "BIOS settings"))
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["daemon"]:
+        return daemon()
+    if args == ["mcp"]:
+        mcp = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cachy-cpu-tuning-mcp")
+        return os.execv(mcp, [mcp])
+    if len(args) == 2 and args[0] == "admin":
+        reply = ask(" ".join(args[1].splitlines()))
+        print(json.dumps(reply))
+        sys.exit(0 if reply.get("ok") else 1)
+    if args:
+        sys.exit("Usage: cachy-cpu-tuning              show the state\n"
+                 "       cachy-cpu-tuning mcp          the MCP server, for an AI program to start\n"
+                 "       cachy-cpu-tuning admin JSON   send one request (root), see PROTOCOL.md\n"
+                 "       cachy-cpu-tuning daemon       run the service (root)")
+    show(ask('{"op": "status"}'))
+
+
+if __name__ == "__main__":
+    main()

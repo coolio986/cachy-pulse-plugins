@@ -1,0 +1,7 @@
+{
+  "id": "cpu-tuning",
+  "title": "CPU tuning",
+  "summary": "Tunes the power, temperature and boost limits and the Curve Optimizer of an AMD Ryzen CPU, with timed trials that undo themselves, stability tests and profiles. The BIOS is never changed. Setup installs a small background service and, where it can be built, the ryzen_smu driver, and asks for an administrator password.",
+  "version": "1.0.0",
+  "api": 3
+}

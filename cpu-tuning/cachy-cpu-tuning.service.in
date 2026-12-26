@@ -1,0 +1,44 @@
+[Unit]
+Description=CPU tuning for Cachy Pulse
+After=systemd-modules-load.service
+# It has to come back every time: the next start undoes a trial that the last one left behind.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/cachy-cpu-tuning daemon
+Environment=TUNING_UID=@UID@
+RuntimeDirectory=cachy-cpu-tuning
+# What to undo and what the BIOS had set are in there
+RuntimeDirectoryPreserve=yes
+StateDirectory=cachy-cpu-tuning
+Restart=always
+RestartSec=1
+WatchdogSec=90
+TimeoutStopSec=60
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+# All of /sys and /proc/sys is read only, and firmware variables and the CMOS memory are out of sight:
+# the only way to the processor is /dev/ryzen_smu, and there is none to the BIOS settings.
+ProtectKernelTunables=yes
+InaccessiblePaths=-/sys/firmware/efi/efivars -/dev/nvram -/dev/mem -/dev/port
+# By group and not by name, so that a driver loaded later works too. /dev/ryzen_smu is a "misc" device.
+DevicePolicy=closed
+DeviceAllow=char-misc rw
+# The kernel log shows hardware errors during a test
+DeviceAllow=/dev/kmsg r
+# SYS_ADMIN: the driver asks for it. SYSLOG: the kernel log. CHOWN: the socket belongs to the user.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYSLOG CAP_CHOWN
+
+[Install]
+WantedBy=multi-user.target

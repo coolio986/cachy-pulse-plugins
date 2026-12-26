@@ -15,10 +15,13 @@ for info in */plugin.json; do
         cp "$id/plugin.json" LICENSE "build/$id/"
         continue
     fi
+    if [ -x "$id/zensmu/build.sh" ] && [ ! -x "$id/zensmu/zensmu" ]; then
+        echo "Build the zensmu that $id carries first, see $id/zensmu/build.sh" >&2; exit 1
+    fi
     c++ ${CXXFLAGS:--O2 -Wall -Wextra} -std=c++17 -fPIC -fvisibility=hidden -shared -Wl,--no-undefined -Iinclude \
         $(pkg-config --cflags Qt6Widgets Qt6Network) "$id/plugin.cpp" -o "$id/plugin.so" $(pkg-config --libs Qt6Widgets Qt6Network)
     strip "$id/plugin.so"
-    (cd "$id" && tar -cf - --exclude=test.py --exclude=__pycache__ --exclude=plugin.cpp .) | tar -xf - -C "build/$id"
+    (cd "$id" && tar -cf - --exclude=test.py --exclude=mcp-test.py --exclude=sim-zensmu --exclude=zensmu/build.sh --exclude=__pycache__ --exclude=plugin.cpp .) | tar -xf - -C "build/$id"
     rm "$id/plugin.so"
     cp LICENSE "build/$id/LICENSE"
 done

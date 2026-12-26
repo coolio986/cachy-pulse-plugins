@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker run --rm -v "$PWD:/src" -w /src rust:1.96-bookworm cpu-tuning/zensmu/build.sh
       - run: |
           docker run --rm -v "$PWD:/src" -w /src debian:12 sh -c "apt-get update -qq &&
             apt-get install -qqy --no-install-recommends g++ pkg-config qt6-base-dev python3 >/dev/null && ./build.sh $GITHUB_REF_NAME"
@@ -39,8 +40,11 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -qqy --no-install-recommends g++ make pkg-config qt6-base-dev
       - run: cmp include/plugin-api.h app/plugin-api.h
       - run: make -C app -j4 gui-test cachy-pulse-agent
+      - run: docker run --rm -v "$PWD:/src" -w /src rust:1.96-bookworm cpu-tuning/zensmu/build.sh
       - run: ./build.sh
       - run: python3 fan-control/test.py app/gui-test
+      - run: python3 cpu-tuning/test.py
+      - run: python3 cpu-tuning/mcp-test.py
       - run: python3 probe-test.py
       - run: sudo apt-get install -qqy btrfs-progs && sudo CI=true python3 btrfs-test.py
       - run: ./setup-test.sh debian:13
