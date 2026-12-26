@@ -56,7 +56,7 @@ try:
     (top / "my file (1).bin").write_bytes(b"again" * 40000)
     sh("sync")
     row, files = report()
-    assert {f["status"] for f in files.values()} == {"good"}, files
+    assert {f["status"] for f in files.values()} == {"good"} and row["status"] == "warn" and "once more" in row["cells"][2], (row, files)
 
     print(sh("btrfs", "scrub", "start", top))  # In the background, as the button does it
     time.sleep(5)

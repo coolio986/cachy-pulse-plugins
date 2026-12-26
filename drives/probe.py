@@ -325,6 +325,9 @@ def btrfs(report, section, damaged, base):
         report.find(GOOD)
         section.row(GOOD, name, "Btrfs", f"All data was fine on {day(checked)}. The count of {said} is old", action={"kind": "btrfs-reset", "at": at},
                     detail=f"The check read everything and found no damage, so whatever was wrong is gone. Reset the count, so that new errors stand out:\nsudo btrfs device stats -z {shlex.quote(at)}")
+    elif total and s["files"]:
+        report.find(WARN, f"Btrfs {name}: check again after the repairs")
+        section.row(WARN, name, "Btrfs", "The damaged files were replaced or deleted. Check once more to be sure", action=action, detail=f"The button starts the check, or:\n{check}\n\n{about}")
     elif total:
         new = now - grew < 7 * DAY
         report.find(BAD if new else WARN, f"Btrfs {name}: {said} on record")
