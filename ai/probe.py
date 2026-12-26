@@ -4,8 +4,15 @@ import urllib.error, urllib.request
 
 USUAL = {11434: "Ollama", 8000: "vLLM", 8080: "llama.cpp", 1234: "LM Studio", 4000: "LiteLLM", 30000: "SGLang"}
 report = Report()
-servers = report.section("Servers", "Server", "Software", "*Model", "State", ">Running", ">Waiting", ">Answers in", note="Choose a server for details.",
-                         empty="No model server was found on this PC. Servers on other PCs can be added with the button AI servers in the tab This PC.")
+others = []
+if os.environ.get("CACHY_PULSE_PCS") == "stdin":  # The window hands over what the other PCs reported.
+    try:
+        others = [p for p in json.loads(sys.stdin.read() or "[]") if isinstance(p, dict) and p.get("host")]
+    except ValueError:
+        pass
+overview = os.environ.get("CACHY_PULSE_PCS") == "stdin"
+servers = report.section("Servers", "Server", *(["PC"] if overview else []), "Software", "*Model", "State", ">Running", ">Waiting", ">Answers in", note="Choose a server for details.",
+                         empty="No model server was found on this PC. Servers on other PCs show here once this plugin is installed there, or when you add them by address in the tab This PC.")
 
 
 class Stay(urllib.request.HTTPRedirectHandler):  # A redirect could carry the key to somewhere else.
@@ -144,19 +151,53 @@ known = {a.replace("localhost", "127.0.0.1") for _, a, _, _ in wanted}
 here = [(f"Port {p}", f"http://127.0.0.1:{p}", "", False) for p in sorted(USUAL.keys() & listening()) if f"http://127.0.0.1:{p}" not in known]
 with concurrent.futures.ThreadPoolExecutor(12) as pool:
     answers = [s for s in pool.map(ask, (wanted + here)[:40]) if s["wanted"] or not (s.get("down") or s.get("other"))]
+
+
+def place(base):
+    """Host and port of an address"""
+    m = re.match(r"(https?)://(?:[^@/]*@)?(\[[^\]]*\]|[^:/]+)(?::(\d+))?", base)
+    return (m[2].lower(), int(m[3] or (443 if m[1] == "https" else 80))) if m else ("", 0)
+
+
+pcs = {str(p["host"]).lower(): str(p.get("name") or p["host"]) for p in others}
+rows = []  # The PC, its row, and whether it answers here
 for s in answers:
-    if not s["wanted"]:
-        s["name"] = "This PC, " + s["name"].lower()
+    host, port = place(s["base"])
+    mine = not s["wanted"] or host in ("127.0.0.1", "localhost", "[::1]")
     if s["level"] in (WARN, BAD):
-        report.find(s["level"], f"{s['name']}: {s['state'][0].lower() + s['state'][1:]}")
+        # Trouble on another PC is not trouble with this one, so it never turns this light red.
+        report.find(s["level"] if mine else WARN, f"{s['name']}: {s['state'][0].lower() + s['state'][1:]}")
     count = lambda v: "–" if v is None else f"{v:.0f}"
-    servers.row(s["level"], s["name"], s["software"] or "–", (s["models"][0] + (f" and {len(s['models']) - 1} more" if len(s["models"]) > 1 else "")) if s["models"] else "–", s["state"], count(s["running"]), count(s["waiting"]),
-                "–" if s.get("down") else f"{1000 * s['time']:.0f} ms", detail="\n".join([s["base"], *s["facts"]] + (["Models: " + ", ".join(s["models"])] if len(s["models"]) > 1 else [])))
-servers.sort()
+    rows.append({"pc": "This PC" if mine else pcs.get(host, host), "at": (host, port), "down": bool(s.get("down")), "status": s["level"], "cells": [
+        s["name"], s["software"] or "–", (s["models"][0] + (f" and {len(s['models']) - 1} more" if len(s["models"]) > 1 else "")) if s["models"] else "–", s["state"], count(s["running"]), count(s["waiting"]),
+        "–" if s.get("down") else f"{1000 * s['time']:.0f} ms"], "detail": "\n".join([s["base"], *s["facts"]] + (["Models: " + ", ".join(s["models"])] if len(s["models"]) > 1 else []))})
+elsewhere = []  # Reports of PCs none of whose servers were asked from here
+for p in others:
+    host, found = str(p["host"]).lower(), [x for x in (p.get("report") or {}).get("sections") or [] if x.get("title") == "Servers"]
+    asked = any(r["at"][0] == host and not r["down"] for r in rows)
+    if found and not asked:
+        elsewhere.append(p["report"])
+    for x in found[0]["rows"] if found else []:
+        port = place(x["detail"])[1]
+        known = [r for r in rows if r["at"] == (host, port)]
+        if known and not known[0]["down"]:
+            continue
+        cells = [str(c) for c in x["cells"]]
+        rows.append({"pc": pcs[host], "at": (host, port), "down": False, "status": x["status"], "cells": [f"{pcs[host]}, {cells[0][0].lower() + cells[0][1:]}", *cells[1:]], "detail": "Seen on that PC itself.\n" + x["detail"]})
+        if known:
+            known[0]["detail"] += "\n\nIt runs, but this address does not reach it. It may only accept connections from its own PC, or a firewall is in the way."
+if overview:
+    rows.sort(key=lambda r: (r["pc"] != "This PC", r["pc"].lower()))
+for r in rows:
+    servers.row(r["status"], r["cells"][0], *([r["pc"]] if overview else []), *r["cells"][1:], detail=r["detail"])
+if not overview:
+    servers.sort()
 
 
 def total(key):
     found = [s[key] for s in answers if s[key] is not None]
+    name = {"made": "Writing", "read": "Reading", "running": "Requests"}.get(key)
+    found += [m["value"] for p in elsewhere for m in p.get("metrics") or [] if m.get("name") == name and isinstance(m.get("value"), (int, float))]
     return sum(found) if found else None
 
 
@@ -180,7 +221,7 @@ for path in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
         gpus.row(GOOD, read(base + "/product_name") or "AMD " + base.split("/")[-2], size(int(read(base + "/mem_info_vram_used", "0"))), size(whole), read(base + "/gpu_busy_percent", "–") + " %", "–")
 if not gpus["rows"]:
     report.sections.remove(gpus)
-up = sum(not s.get("down") for s in answers)
+up = sum(not r["down"] for r in rows)
 if up:
     report.find(GOOD)
-report.send(f"{up} of {many(len(answers), 'server')} up" if answers else "No model servers found")
+report.send(f"{up} of {many(len(rows), 'server')} up" if rows else "No model servers found")

@@ -8,7 +8,7 @@ Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that w
 | Services and logs | Failed and restarting services, new errors in the log, crashes and unclean shutdowns | Every PC with systemd |
 | Containers | State, health, restarts, CPU and memory of Docker and Podman containers | Every PC |
 | Updates | Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries | Arch, Debian, Ubuntu, Fedora, openSUSE and relatives |
-| AI servers | Which model servers are up, the loaded model, tokens per second, waiting requests and GPU memory. Knows Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM | Every PC, and servers you add by address |
+| AI servers | Which model servers are up, the loaded model, tokens per second, waiting requests and GPU memory. Knows Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM | Every PC, each with its own servers. This PC shows all of them, and servers you add by address |
 | [Fan control](fan-control/README.md) | Sets the speed of case fans, CPU fans and cooler pumps, fixed or by CPU temperature | This PC only, an MSI board with a Nuvoton NCT6687D |
 
 All but Fan control only read, and use no administrator rights. They need `python3` on the PC they look at. Green means fine, yellow means look at it when you have time, red means act.
@@ -44,7 +44,7 @@ Make a folder named after the plugin's id with a `plugin.json` and one of these.
 }
 ```
 
-`status` is `good`, `warn`, `bad` or `none`. A metric with `"counter": true` is shown as its rate per second. `*` marks the column that takes the free space, `>` a column of numbers. In `plugin.json`, `"api"` is 4, `every` is the number of seconds between checks and `live` the same while the page is open. `settings` describes a list that the user can edit, see `ai/plugin.json`.
+`status` is `good`, `warn`, `bad` or `none`. A metric with `"counter": true` is shown as its rate per second. `*` marks the column that takes the free space, `>` a column of numbers. In `plugin.json`, `"api"` is 4, `every` is the number of seconds between checks and `live` the same while the page is open. `settings` describes a list that the user can edit, see `ai/plugin.json`. With `"overview": true`, the probe on This PC finds `CACHY_PULSE_PCS=stdin` in its environment and gets the latest reports of the other PCs on its standard input, as a list of `name`, `host` and `report`. Older versions of Cachy Pulse leave this out.
 
 **A page of its own** works on the PC it is installed on. Write `plugin.cpp`, and `install.sh` if it needs parts in the system. `install.sh` runs as root after the user agrees, and `install.sh remove` has to undo it. The interface is in `include/plugin-api.h`, a copy of the file in Cachy Pulse, and `"api"` is 3. Use only public Qt 6.4 API.
 

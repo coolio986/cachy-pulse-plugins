@@ -6,7 +6,7 @@ here = pathlib.Path(__file__).resolve().parent
 tmp = pathlib.Path(tempfile.mkdtemp())
 
 
-def probe(name, tools=None, **env):
+def probe(name, tools=None, stdin="", **env):
     """The report of a probe that finds nothing but these tools: name to the shell script that plays it."""
     if tools is not None:
         folder = pathlib.Path(tempfile.mkdtemp(dir=tmp))
@@ -14,7 +14,7 @@ def probe(name, tools=None, **env):
             (folder / tool).write_text("#!/bin/sh\n" + script)
             (folder / tool).chmod(0o755)
         env["PATH"] = str(folder)
-    r = subprocess.run([here / "build" / name / "probe"], env={**os.environ, "CACHY_PULSE_CONFIG": str(tmp), **env}, capture_output=True, text=True, timeout=100)
+    r = subprocess.run([here / "build" / name / "probe"], env={**os.environ, "CACHY_PULSE_CONFIG": str(tmp), **env}, capture_output=True, input=stdin, text=True, timeout=100)
     assert r.returncode == 0, (name, r.stderr)
     report = json.loads(r.stdout)
     assert report["status"] in ("good", "warn", "bad", "none") and report["summary"], report
@@ -169,7 +169,7 @@ def ai():
             def log_message(self, *_):
                 pass
 
-        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+        s = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Answer)
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s.server_port
 
@@ -189,6 +189,16 @@ def ai():
     assert {m["name"]: m["value"] for m in r["metrics"]}["Writing"] >= 1500
     assert not [s for s in seen if s[0] == thief], "followed a redirect with the key"
     assert {s[2] for s in seen if s[0] == vllm and s[2]} == {"Bearer secret-V"}
+
+    # The overview: 127.0.0.2 stands for another PC. One of its servers is also listed here, one is not, and one does not answer from here.
+    (tmp / "ai.json").write_text(json.dumps({"servers": [{"Name": "Listed", "Address": f"127.0.0.2:{vllm}"}, {"Name": "Shut", "Address": "127.0.0.2:9"}]}))
+    row = lambda port: {"status": "good", "cells": [f"Port {port}", "vLLM", "m", "Idle", "0", "0", "1 ms"], "detail": f"http://127.0.0.1:{port}\nfact"}
+    pcs = [{"name": "Rack", "host": "127.0.0.2", "report": {"metrics": [{"name": "Writing", "value": 5}], "sections": [{"title": "Servers", "rows": [row(vllm), row(9), row(77)]}]}}, {"name": "Off", "host": "10.9.9.9", "report": {}}]
+    r = probe("ai", {}, stdin=json.dumps(pcs), CACHY_PULSE_PCS="stdin")
+    got = {k: (v["status"], v["cells"][1]) for k, v in rows(r, "Servers").items() if v["cells"][1] != "This PC"}
+    assert got == {"Listed": ("warn", "Rack"), "Shut": ("bad", "Rack"), "Rack, port 9": ("good", "Rack"), "Rack, port 77": ("good", "Rack")}, got
+    assert "does not reach it" in rows(r, "Servers")["Shut"]["detail"] and r["status"] == "warn", r["status"]
+    assert {m["name"]: m["value"] for m in r["metrics"]}["Writing"] == 1500
 
 
 if sys.argv[1:] == ["real"]:
