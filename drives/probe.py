@@ -79,18 +79,23 @@ def drives(report):
 
         if nvme and nvme.get("SmartUpdated"):
             a = busctl("call", U, path, U + ".NVMe.Controller", "SmartGetAttributes", "a{sv}", "0") or {}
-            temp, hours = nvme["SmartTemperature"] - 273, nvme["SmartPowerOnHours"]
+            temp, hours = nvme["SmartTemperature"] - 273 if nvme.get("SmartTemperature") else None, nvme.get("SmartPowerOnHours")
             used, errors = a.get("percent_used"), a.get("media_errors")
             for w in nvme.get("SmartCriticalWarning") or []:
                 bad(BAD, "The drive itself warns: " + str(w).replace("_", " "))
-            if a:
-                facts += [f"Spare blocks left: {a['avail_spare']} % (the drive warns below {a['spare_thresh']} %)",
-                          f"Written {size(a['total_data_written'])}, read {size(a['total_data_read'])}",
-                          f"Switched on {a['power_cycles']} times, {a['unsafe_shutdowns']} without a clean shutdown"]
-                if a["avail_spare"] <= a["spare_thresh"]:
+            # Drives in virtual machines and some others leave out part of this.
+            spare, least = a.get("avail_spare"), a.get("spare_thresh")
+            if spare is not None and least is not None:
+                facts.append(f"Spare blocks left: {spare} % (the drive warns below {least} %)")
+                if spare <= least:
                     bad(BAD, "Its spare blocks are used up")
-                elif a["avail_spare"] <= a["spare_thresh"] + 15:
+                elif spare <= least + 15:
                     bad(WARN, "Few spare blocks are left")
+            if "total_data_written" in a and "total_data_read" in a:
+                facts.append(f"Written {size(a['total_data_written'])}, read {size(a['total_data_read'])}")
+            if "power_cycles" in a:
+                facts.append(f"Switched on {a['power_cycles']} times" + (f", {a['unsafe_shutdowns']} without a clean shutdown" if "unsafe_shutdowns" in a else ""))
+            if temp is not None:
                 limit = a.get("wctemp", 0) - 273
                 if limit > 0 and temp >= limit:
                     bad(WARN, f"{temp} °C is above its limit of {limit} °C")

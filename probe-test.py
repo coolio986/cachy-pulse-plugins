@@ -55,6 +55,11 @@ def drives():
     assert r["status"] == "bad"
     r = probe("drives", {"busctl": 'case "$*" in *GetManagedObjects*) ' + say({"type": "x", "data": [objects]}) + ";;\n*NVMe*) " + say({"type": "x", "data": [typed({**health, "percent_used": 85, "wctemp": 300})]}) + ";;\n*) exit 1 ;; esac"})
     assert rows(r, "Drives")["Good"]["status"] == "warn" and "85 %" in rows(r, "Drives")["Good"]["detail"]
+    # A drive may leave out any of its values.
+    bare = {"/d/bare": drive("Bare", NVMe_Controller={"SmartUpdated": 1}), "/d/old": drive("Old", Drive_Ata={"SmartSupported": True, "SmartUpdated": 1})}
+    for left in [{}, *({k: v for k, v in health.items() if k != gone} for gone in health)]:
+        r = probe("drives", {"busctl": 'case "$*" in *GetManagedObjects*) ' + say({"type": "x", "data": [{**bare, **objects}]}) + ";;\n*NVMe*) " + say({"type": "x", "data": [typed(left)]}) + ";;\n*) exit 1 ;; esac"})
+        assert {k: rows(r, "Drives")[k]["status"] for k in ("Bare", "Old", "Good")} == {"Bare": "good", "Old": "good", "Good": "good"}, (left, r)
     r = probe("drives", {"busctl": "exit 1"})
     assert r["status"] != "bad" and "nstall" not in json.dumps(r["sections"][0]), r  # Without UDisks2, the kernel has to do.
 
