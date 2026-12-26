@@ -1,3 +1,5 @@
+import shlex
+
 # Drive health from UDisks2, which needs no administrator rights, plus what Btrfs and software RAID count themselves.
 def plain(v):
     """Values of busctl's JSON without their types"""
@@ -130,32 +132,219 @@ def drives(report):
     return watched
 
 
+DAY = 86400
+KEEP = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "cachy-pulse")
+
+
+def remembered(uuid):
+    """What earlier runs learned. The system may keep its log for a day only."""
+    try:
+        with open(f"{KEEP}/btrfs-{uuid}.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(uuid, s):
+    try:
+        os.makedirs(KEEP, mode=0o700, exist_ok=True)
+        with open(f"{KEEP}/btrfs-{uuid}.new", "w") as f:
+            json.dump(s, f)
+        os.replace(f"{KEEP}/btrfs-{uuid}.new", f"{KEEP}/btrfs-{uuid}.json")
+    except OSError:
+        pass
+
+
+def follow(s, devices, now):
+    """Brings what is known up to date with the messages of the kernel since the last time."""
+    out, _ = run("journalctl", "_TRANSPORT=kernel", "--since", f"@{int(s.get('seen', now - 90 * DAY))}", "-o", "short-unix", "--no-pager", "-g", "BTRFS|btrfs_")
+    files, places = s.setdefault("files", {}), s.setdefault("places", {})
+    boot = int((re.search(r"^btime (\d+)", read("/proc/stat"), re.M) or [0, 0])[1])
+    if s.get("running") and min(s["running"].values()) < boot:
+        s["running"], s["stopped"] = {}, True  # A restart ended it.
+    for line in (out or "").splitlines():
+        m = re.match(r"(\d+\.\d+) \S+ kernel: (.*)", line)
+        if not m or float(m[1]) <= s.get("seen", 0):
+            continue
+        at, text = float(m[1]), m[2]
+        s["seen"] = at
+        if "callbacks suppressed" in text and "btrfs" in text and s.get("running"):
+            s["partial"] = True
+        device = re.search(r"\(device ([^\s):]+)", text)
+        if not device or device[1] not in devices:
+            continue
+        logical = re.search(r"at logical (\d+)", text)
+        if m := re.search(r"bdev .* errs: .*corrupt (\d+)", text):
+            s.setdefault("counts", []).append([at, int(m[1])])
+        elif m := re.search(r"scrub: started on devid (\d+)", text):
+            if not s.get("running"):
+                s.update(began=at, partial=False)
+            s.setdefault("running", {})[m[1]] = at
+            s["stopped"] = False
+        elif m := re.search(r"scrub: (not )?finished on devid (\d+) with status: (-?\d+)", text):
+            s.setdefault("running", {}).pop(m[2], None)
+            if m[1] or m[3] != "0":
+                s["stopped"] = True
+            elif not s["running"] and not s.get("stopped") and s.get("began"):
+                s["checked"] = at  # All of it was read, so older findings are out of date.
+                for found in (files, places):
+                    for key in [k for k, f in found.items() if f["at"] < s["began"]]:
+                        del found[key]
+        elif "fixed up error" in text and logical:  # From a second copy
+            places.pop(logical[1], None)
+            for key in [k for k, f in files.items() if f.get("logical") == logical[1]]:
+                del files[key]
+        elif m := re.search(r"root (\d+),? ino(?:de)? (\d+)(?:.*\(path: (.*)\)$)?", text):
+            key = f"{m[1]}:{m[2]}"
+            if m[3] or key not in files:
+                if len(files) < 2000:
+                    files[key] = {"at": at, "path": m[3], "logical": logical and logical[1]}
+            else:
+                files[key]["at"] = at
+            if logical:
+                places[logical[1]] = {"at": at, "file": True}
+        elif logical and re.search(r"unable to fixup|error at logical|unrepaired", text) and len(places) < 5000:
+            old = places.get(logical[1], {})
+            places[logical[1]] = {"at": at, "file": old.get("file", False), "metadata": "metadata" in text or old.get("metadata", False)}
+
+
+def advice(path):
+    """What a damaged file is, and how to get it back"""
+    name = shlex.quote(path)
+    if re.match(r"/(usr|etc|opt|boot|var/lib)/", path):
+        for tool, ask, again in (("pacman", ("pacman", "-Qoq", path), "sudo pacman -S {}"), ("dpkg", ("dpkg", "-S", path), "sudo apt-get install --reinstall {}"),
+                                 ("dnf", ("rpm", "-qf", "--qf", "%{NAME}\n", path), "sudo dnf reinstall {}"), ("zypper", ("rpm", "-qf", "--qf", "%{NAME}\n", path), "sudo zypper install --force {}")):
+            if shutil.which(tool):
+                out, code = run(*ask)
+                if not code and out and out.strip():
+                    package = out.splitlines()[0].split(":")[0].strip()
+                    return "Part of " + package, "Reinstall it", "This puts a good copy in its place:\n" + again.format(shlex.quote(package))
+    if re.search(r"^/var/(cache|tmp)/|^/tmp/|/\.cache/|/[Cc]aches?/|/shadercache/|/__pycache__/|/node_modules/", path):
+        return "Temporary copy", "Delete it", f"Programs make such files again when they need them:\nsudo rm {name}"
+    if path.startswith("/var/log/"):
+        return "Log", "Delete it", f"Only old messages are lost:\nsudo rm {name}"
+    if "/steamapps/" in path:
+        return "Steam game", "Let Steam repair it", "In Steam, right-click the game, then Properties, Installed Files, Verify integrity of game files."
+    return "Your file" if path.startswith(("/home/", "/root/")) else "File", "Restore it from a backup", (
+        "1. Put a good copy in its place, from a backup or a new download. Delete the damaged file first.\n"
+        f"2. Without a copy, save what can still be read. The damaged parts become zeros:\ndd if={name} of=RESCUED_FILE bs=4096 conv=noerror,sync\n(Put RESCUED_FILE somewhere else.)")
+
+
+def btrfs(report, section, damaged, base):
+    now, uuid = time.time(), os.path.basename(base)
+    devices = sorted(os.listdir(base + "/devices")) if os.path.isdir(base + "/devices") else []
+    stats = glob.glob(base + "/devinfo/*/error_stats")
+    if not stats:
+        return
+    counts = {}
+    for path in stats:
+        for line in read(path).splitlines():
+            if len(line.split()) == 2:
+                counts[line.split()[0]] = counts.get(line.split()[0], 0) + int(line.split()[1])
+    total, corrupt = sum(counts.values()), counts.get("corruption_errs", 0)
+    name = read(base + "/label") or ", ".join(devices)
+    if any(read(p) == "1" for p in glob.glob(base + "/devinfo/*/missing")):
+        report.find(BAD, f"Btrfs {name}: a drive is missing")
+        section.row(BAD, name, "Btrfs", "A drive is missing", detail="One of the drives of this file system does not answer. Check its cable and power, then restart. Do not reset or format anything before that.")
+
+    mounts = {}  # Subvolume to where it is mounted
+    for line in read("/proc/self/mountinfo").splitlines():
+        left, right = line.split(" - ")
+        kind, device, options = right.split()[:3]
+        top, where = (re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), x) for x in left.split()[3:5])
+        volume, below = re.search(r"subvolid=(\d+)", options), re.search(r"subvol=(\S+)", options)
+        if kind == "btrfs" and os.path.basename(os.path.realpath(device)) in devices and volume and below and re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), below[1]) == top:
+            mounts.setdefault(volume[1], where)
+    at = "/" if "/" in mounts.values() else min(mounts.values(), default="/", key=len)
+
+    s = remembered(uuid)
+    before = s.get("count")
+    follow(s, devices, now)
+    # Since when has the count been what it is? The kernel names it at every mount, which may be longer ago than the first look.
+    if before is not None and total > before:
+        s["grew"] = now
+    if before is None or total != before:
+        s["since"] = min([t for t, n in s.get("counts", []) if n == corrupt] or [now]) if before is None else now
+    s.pop("counts", None)
+    s["count"] = total
+    remember(uuid, s)
+
+    open_files = 0
+    for key, f in sorted(s["files"].items(), key=lambda x: x[1]["path"] or ""):
+        root, inode = key.split(":")
+        if int(root) > 1 << 63 or f["path"] is None and root not in mounts:
+            continue
+        if f["path"] is None:
+            open_files += 1
+            damaged.row(BAD, f"File number {inode} below {mounts[root]}", "Unknown", "Find its name", detail=f"This shows which file it is:\nsudo btrfs inspect-internal inode-resolve {inode} {shlex.quote(mounts[root])}\n\nThe full check also finds out.")
+            continue
+        if root not in mounts:
+            open_files += 1
+            damaged.row(BAD, f["path"], "In a snapshot", "Delete that snapshot", detail=f"It lies in subvolume {root}, which is not mounted. Usually that is an old snapshot. This lists them:\nsudo btrfs subvolume list {shlex.quote(at)}")
+            continue
+        path = os.path.join(mounts[root], f["path"])
+        try:
+            now_there = os.lstat(path)
+            replaced = now_there.st_ino != int(inode) or now_there.st_mtime > f["at"]
+        except (FileNotFoundError, NotADirectoryError):
+            replaced = True
+        except OSError:
+            replaced = False  # Not visible to this user
+        if replaced:
+            damaged.row(GOOD, path, "Replaced or deleted since", "Nothing", detail="It leaves this list with the next check.")
+            continue
+        open_files += 1
+        what, do, how = advice(path) if len(damaged["rows"]) < 100 else ("File", "Replace it", "Repair the others first, then check again.")
+        damaged.row(BAD, path, what, do, detail=how + "\n\nWhen all files here are dealt with, check the data again.")
+    damaged.sort()
+
+    lost = [p for p in s["places"].values() if not p.get("file")]
+    metadata = any(p.get("metadata") for p in lost)
+    checked, grew = s.get("checked"), s.get("grew", 0)
+    day = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+    words = {"write_errs": "write", "read_errs": "read", "flush_errs": "flush", "corruption_errs": "corruption", "generation_errs": "generation"}
+    said = ", ".join(f"{n} {words.get(k, k)}" for k, n in counts.items() if n) + (" error" if total == 1 else " errors")
+    check = f"sudo btrfs scrub start {shlex.quote(at)}"
+    action = {"kind": "btrfs-check", "at": at}
+    about = ("Btrfs keeps a checksum of all data. A corruption error means that what it read did not match, so it refused to hand out wrong data. "
+             "The count only ever goes up, and reading the same bad spot again counts again. Many errors can come from a single file.\n\n"
+             "Usual causes: a crash or power loss, unstable memory (often from overclocking, EXPO or XMP), or a failing drive. If new errors keep coming, test the memory first, for example with memtest86+.")
+    if s.get("running"):
+        section.row(NONE, name, "Btrfs", f"Checking all data since {day(min(s['running'].values()))}", detail=f"You can go on working. Damaged files show here as they are found. To stop it:\nsudo btrfs scrub cancel {shlex.quote(at)}")
+        if open_files:
+            report.find(BAD, f"Btrfs {name}: {many(open_files, 'damaged file')}")
+    elif open_files or lost:
+        text = many(open_files, "damaged file") if open_files else "Damage in its own structures" if metadata else f"{many(len(lost), 'damaged place')} without a file name"
+        report.find(BAD, f"Btrfs {name}: {text[0].lower() + text[1:]}")
+        steps = ("1. Deal with the files listed under Damaged files.\n2. Check all data again, with the button or with:  " + check) if open_files else (
+            "This is serious. Copy everything you need to another drive now, while it can be read. Then make the file system anew. Do not use btrfs check --repair without expert advice."
+            if metadata else "No file could be named. The spots may belong to deleted files or snapshots. Delete old snapshots, then check again:  " + check)
+        section.row(BAD, name, "Btrfs", text + (f", found by the check of {day(checked)}" if checked else ""), action=action, detail=steps + (
+            "\n\nThe kernel left out some messages, so there may be more files. They show with the next check." if s.get("partial") else "") + "\n\n" + about)
+    elif total and checked and grew < checked:
+        report.find(GOOD)
+        section.row(GOOD, name, "Btrfs", f"All data was fine on {day(checked)}. The count of {said} is old", action={"kind": "btrfs-reset", "at": at},
+                    detail=f"The check read everything and found no damage, so whatever was wrong is gone. Reset the count, so that new errors stand out:\nsudo btrfs device stats -z {shlex.quote(at)}")
+    elif total:
+        new = now - grew < 7 * DAY
+        report.find(BAD if new else WARN, f"Btrfs {name}: {said} on record")
+        section.row(BAD if new else WARN, name, "Btrfs", f"{said} on record, " + (f"new ones on {day(grew)}" if grew else f"no new ones since {day(s['since'])}") + ". Files unknown until a check", action=action, detail=(
+            "Which files are damaged is not known yet" + (", because the last check did not finish" if s.get("stopped") else "") + ". A check reads all data and names them. It changes no files, takes a few minutes per 100 GB on an SSD, and you can go on working. "
+            f"Start it with the button, or with:\n{check}\n\n" + about))
+    else:
+        section.row(GOOD, name, "Btrfs", "No errors on record" + (f". All data was fine on {day(checked)}" if checked else ""))
+
+
 def filesystems(report):
     section = report.section("File systems and RAID", "Name", "Kind", "*State")
-    log, _ = run("journalctl", "-k", "--since", "-7d", "-o", "cat", "--no-pager", "-g", r"BTRFS (error|critical)|BTRFS warning.*(csum|checksum)|EXT4-fs error|I/O error|XFS.*(corrupt|error)")
+    damaged = report.section("Damaged files", "*File", "What it is", "What to do", note="The content of these files does not match its checksum. Choose one for the steps.")
+    # Not with -k, which would leave out everything before the last start.
+    log, _ = run("journalctl", "_TRANSPORT=kernel", "--since", "-7d", "-o", "cat", "--no-pager", "-g", r"EXT4-fs error|I/O error|XFS.*(corrupt|error)")
     fresh = [line for line in (log or "").splitlines() if line and not line.startswith("--")]
-    for path in glob.glob("/sys/fs/btrfs/*-*/devinfo/*/error_stats"):
-        base = path.split("/devinfo/")[0]
-        counts = dict(line.split() for line in read(path).splitlines() if len(line.split()) == 2)
-        total = sum(map(int, counts.values()))
-        name = read(base + "/label") or ", ".join(sorted(os.listdir(base + "/devices")))
-        missing = read(os.path.dirname(path) + "/missing") == "1"
-        recent = [line for line in fresh if "BTRFS" in line and any(d in line for d in os.listdir(base + "/devices"))]
-        words = {"write_errs": "write", "read_errs": "read", "flush_errs": "flush", "corruption_errs": "corruption", "generation_errs": "generation"}
-        said = ", ".join(f"{int(n)} {words.get(k, k)}" for k, n in counts.items() if int(n))
-        if missing:
-            report.find(BAD, f"Btrfs {name}: a drive is missing")
-            section.row(BAD, name, "Btrfs", "A drive is missing")
-        elif total:
-            level = BAD if recent else WARN
-            report.find(level, f"Btrfs {name}: {said} errors on record")
-            section.row(level, name, "Btrfs", f"{said} errors on record, " + ("new ones in the last 7 days" if recent else "none new in the last 7 days"), detail=(
-                "\n".join(recent[-5:]) + "\n\n" if recent else "") +
-                "Btrfs counts these until someone resets them, so they may be old. Corruption means that data did not match its checksum: from a failing drive, "
-                "bad or overclocked memory, or a crash.\n\n1. Check all data:  sudo btrfs scrub start -B /\n2. See which files are affected:  sudo journalctl -k -g 'checksum error'\n"
-                "3. Restore those from a backup. If the scrub finds nothing, reset the count:  sudo btrfs device stats -z /\n\n(For another file system, use its folder in place of /)")
-        else:
-            section.row(GOOD, name, "Btrfs", "No errors on record")
+    for base in sorted(glob.glob("/sys/fs/btrfs/*-*")):
+        btrfs(report, section, damaged, base)
+    if not damaged["rows"]:
+        report.sections.remove(damaged)
     array = None
     for line in read("/proc/mdstat").splitlines():
         m = re.match(r"(md\S+) : (\S+)(?: \(.*?\))? ?(\S*)", line)
@@ -167,7 +356,7 @@ def filesystems(report):
             section.row(GOOD if whole else BAD, array[0], array[2] or "RAID", f"{state[2]} of {state[1]} drives work")
             if not whole:
                 report.find(BAD, f"RAID {array[0]} runs without {many(state[3].count('_'), 'drive')}")
-    other = [line for line in fresh if "BTRFS" not in line]
+    other = fresh
     if other:
         report.find(BAD, f"{many(len(other), 'disk error')} in the kernel log")
         section.row(BAD, "Kernel log", "Last 7 days", many(len(other), "disk error"), detail="\n".join(other[-12:]))

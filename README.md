@@ -4,7 +4,7 @@ Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that w
 
 | Plugin | What it does | Works on |
 | --- | --- | --- |
-| Drive health | Wear, temperature, errors and early signs of failure of SSDs and hard disks, plus the error counts of Btrfs and software RAID | Every PC. Wear and age only where UDisks2 runs |
+| Drive health | Wear, temperature, errors and early signs of failure of SSDs and hard disks, which files are damaged on Btrfs and what to do about them, and software RAID | Every PC. Wear and age only where UDisks2 runs |
 | Services and logs | Failed and restarting services, new errors in the log, crashes and unclean shutdowns | Every PC with systemd |
 | Containers | State, health, restarts, CPU and memory of Docker and Podman containers | Every PC |
 | Updates | Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries | Arch, Debian, Ubuntu, Fedora, openSUSE and relatives |
@@ -44,7 +44,7 @@ Make a folder named after the plugin's id with a `plugin.json` and one of these.
 }
 ```
 
-`status` is `good`, `warn`, `bad` or `none`. A metric with `"counter": true` is shown as its rate per second. `*` marks the column that takes the free space, `>` a column of numbers. In `plugin.json`, `"api"` is 4, `every` is the number of seconds between checks and `live` the same while the page is open. `settings` describes a list that the user can edit, see `ai/plugin.json`. With `"overview": true`, the probe on This PC finds `CACHY_PULSE_PCS=stdin` in its environment and gets the latest reports of the other PCs on its standard input, as a list of `name`, `host` and `report`. Older versions of Cachy Pulse leave this out.
+`status` is `good`, `warn`, `bad` or `none`. A metric with `"counter": true` is shown as its rate per second. `*` marks the column that takes the free space, `>` a column of numbers. In `plugin.json`, `"api"` is 4, `every` is the number of seconds between checks and `live` the same while the page is open. `settings` describes a list that the user can edit, see `ai/plugin.json`. A row may carry an `action`, for which Cachy Pulse shows a button on This PC: `{"kind": "btrfs-check", "at": "/"}` or `btrfs-reset`. The commands are part of Cachy Pulse, so a report cannot bring its own. With `"overview": true`, the probe on This PC finds `CACHY_PULSE_PCS=stdin` in its environment and gets the latest reports of the other PCs on its standard input, as a list of `name`, `host` and `report`. Older versions of Cachy Pulse leave this out.
 
 **A page of its own** works on the PC it is installed on. Write `plugin.cpp`, and `install.sh` if it needs parts in the system. `install.sh` runs as root after the user agrees, and `install.sh remove` has to undo it. The interface is in `include/plugin-api.h`, a copy of the file in Cachy Pulse, and `"api"` is 3. Use only public Qt 6.4 API.
 

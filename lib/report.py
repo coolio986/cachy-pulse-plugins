@@ -48,8 +48,8 @@ class Section(dict):
     def __init__(self, title, *columns, note="", empty=""):
         super().__init__(title=title, columns=list(columns), note=note, empty=empty, rows=[])
 
-    def row(self, status, *cells, detail=""):
-        self["rows"].append({"status": status, "cells": [str(c) for c in cells], "detail": detail})
+    def row(self, status, *cells, detail="", action=None):
+        self["rows"].append({"status": status, "cells": [str(c) for c in cells], "detail": detail, **({"action": action} if action else {})})
 
     def sort(self):
         self["rows"].sort(key=lambda r: -RANK[r["status"]])

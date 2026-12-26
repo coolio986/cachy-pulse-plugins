@@ -42,6 +42,7 @@ jobs:
       - run: ./build.sh
       - run: python3 fan-control/test.py app/gui-test
       - run: python3 probe-test.py
+      - run: sudo apt-get install -qqy btrfs-progs && sudo CI=true python3 btrfs-test.py
       - run: ./setup-test.sh debian:13
       - run: ./setup-test.sh archlinux:latest
       # Real containers in every state, with both engines
