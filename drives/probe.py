@@ -219,7 +219,7 @@ def advice(path):
                 if not code and out and out.strip():
                     package = out.splitlines()[0].split(":")[0].strip()
                     return "Part of " + package, "Reinstall it", "This puts a good copy in its place:\n" + again.format(shlex.quote(package))
-    if re.search(r"^/var/(cache|tmp)/|^/tmp/|/\.cache/|/[Cc]aches?/|/shadercache/|/__pycache__/|/node_modules/", path):
+    if re.search(r"^/var/cache/|/\.cache/|/[Cc]aches?/|/shadercache/|/__pycache__/|/node_modules/", path):
         return "Temporary copy", "Delete it", f"Programs make such files again when they need them:\nsudo rm {name}"
     if path.startswith("/var/log/"):
         return "Log", "Delete it", f"Only old messages are lost:\nsudo rm {name}"

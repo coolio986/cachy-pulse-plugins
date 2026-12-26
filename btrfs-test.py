@@ -3,7 +3,7 @@ Mounts file systems and writes to the kernel log, so it runs only on a throwaway
 import json, os, pathlib, subprocess, tempfile, time
 
 assert os.environ.get("CI") and os.getuid() == 0, "Only for a throwaway machine, as root"
-tmp = pathlib.Path(tempfile.mkdtemp())
+tmp = pathlib.Path(tempfile.mkdtemp(dir="/mnt"))
 image, top = tmp / "image", tmp / "top"
 top.mkdir()
 marks = {"my file (1).bin": b"PATTERN-A", ".cache/thing/blob": b"PATTERN-B"}
