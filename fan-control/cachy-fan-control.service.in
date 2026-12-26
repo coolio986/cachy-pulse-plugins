@@ -1,0 +1,19 @@
+[Unit]
+Description=Fan control for Cachy Pulse
+After=systemd-modules-load.service
+
+[Service]
+ExecStart=/usr/local/bin/cachy-fan-control daemon
+Environment=FAN_UID=@UID@
+RuntimeDirectory=cachy-fan-control
+StateDirectory=cachy-fan-control
+Restart=always
+RestartSec=2
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

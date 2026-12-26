@@ -1,0 +1,373 @@
+#!/usr/bin/python3 -I
+"""Fan control for boards with a Nuvoton NCT6687D (nct6687 driver).
+
+"cachy-fan-control daemon" runs as root and is the only part that touches hardware.
+Every other command, and the page in Cachy Pulse, talks to it over a Unix socket.
+"""
+import glob, json, os, signal, socket, sys, time
+
+SYSFS = os.environ.get("FAN_SYSFS", "/sys/class/hwmon")
+SOCKET = os.environ.get("FAN_SOCKET", "/run/cachy-fan-control/socket")
+STATE = os.environ.get("FAN_STATE", "/var/lib/cachy-fan-control/config.json")
+
+MIN_DUTY = 30          # never drive a controlled header lower than this, percent
+HOT, COOL = 92.0, 85.0 # force 100 % from HOT until back below COOL (Tctl, Celsius)
+WATCHDOG = 15          # seconds until the driver hands control back to the BIOS
+REWRITE = 30           # rewrite an unchanged duty this often
+RETRY = 10             # seconds before a header that failed is tried again
+FALL = 2.0             # curve mode: slowest-to-fall limit, percent per second
+STALL_TICKS = 5
+DEFAULT = {"mode": "auto", "duty": 100, "curve": [[40, 60], [55, 70], [65, 80], [75, 100]]}
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def number(value, low, high, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f"{what} must be a number from {low} to {high}")
+    return value
+
+
+def validate(config):
+    """Return a clean copy of one header's settings or raise ValueError."""
+    if config.get("mode") not in ("auto", "fixed", "curve"):
+        raise ValueError("mode must be auto, fixed or curve")
+    curve = config.get("curve")
+    if not isinstance(curve, list) or not 2 <= len(curve) <= 8:
+        raise ValueError("curve needs 2 to 8 points")
+    points = []
+    for point in curve:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError("a curve point is [temperature, duty]")
+        points.append([number(point[0], 20, 95, "curve temperature"),
+                       number(point[1], MIN_DUTY, 100, "curve duty")])
+    for a, b in zip(points, points[1:]):
+        if b[0] <= a[0] or b[1] < a[1]:
+            raise ValueError("curve temperatures must rise and duties must not fall")
+    return {"mode": config["mode"], "duty": number(config.get("duty"), MIN_DUTY, 100, "duty"), "curve": points}
+
+
+def interpolate(curve, temp):
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    for (t0, d0), (t1, d1) in zip(curve, curve[1:]):
+        if temp <= t1:
+            return d0 + (d1 - d0) * (temp - t0) / (t1 - t0)
+    return curve[-1][1]
+
+
+class Board:
+    """The hwmon files of the fan controller and the CPU sensor."""
+
+    def __init__(self):
+        self.fan = self.cpu = None
+
+    def locate(self):
+        self.fan = self.cpu = None
+        readonly = False
+        for path in sorted(glob.glob(SYSFS + "/hwmon*")):
+            try:
+                name = read(path + "/name")
+            except OSError:
+                continue
+            if name == "k10temp":
+                self.cpu = path
+            elif name.startswith("nct668"):
+                # The in-kernel nct6683 driver uses the same name but cannot write.
+                if os.path.exists(path + "/fan_control_watchdog"):
+                    self.fan = path
+                else:
+                    readonly = True
+        if not self.fan:
+            raise OSError("fan controller is held by a driver without fan control and watchdog support "
+                          "(nct6683, or an old nct6687)" if readonly
+                          else "fan controller not found; is the nct6687 driver loaded?")
+
+    def temperature(self):
+        try:
+            return int(read(self.cpu + "/temp1_input")) / 1000 if self.cpu else None
+        except (OSError, ValueError):
+            return None
+
+    def headers(self):
+        found = []
+        for n in range(1, 9):
+            base = f"{self.fan}/"
+            if not os.path.exists(f"{base}pwm{n}"):
+                continue
+            try:
+                label = read(f"{base}fan{n}_label")
+            except OSError:
+                label = f"Fan {n}"
+            found.append({"header": n, "label": label, "rpm": int(read(f"{base}fan{n}_input")),
+                          "duty": round(int(read(f"{base}pwm{n}")) * 100 / 255),
+                          "manual": read(f"{base}pwm{n}_enable") == "1"})
+        return found
+
+    def lease(self, seconds):
+        write(self.fan + "/fan_control_watchdog", seconds)
+
+    def set_duty(self, header, percent):
+        write(f"{self.fan}/pwm{header}", round(percent * 255 / 100))
+
+    def firmware(self, header):
+        write(f"{self.fan}/pwm{header}_enable", 2)
+
+
+class Held:
+    """What the service remembers about a header while it drives it."""
+
+    def __init__(self):
+        self.sent = None      # duty last written
+        self.sent_at = 0.0
+        self.level = None     # curve output after the fall limit
+        self.spun = False
+        self.stalled = 0
+
+
+class Controller:
+    def __init__(self):
+        self.board = Board()
+        self.held = {}        # headers in manual mode because of this process
+        self.failed = {}      # header: (time to try again, what went wrong)
+        self.leased = False
+        self.hot = False
+        self.status = {"error": "starting"}
+        self.config = {}      # header: settings. One that is missing belongs to the BIOS.
+        try:
+            with open(STATE) as f:
+                for key, value in json.load(f)["headers"].items():
+                    self.config[int(number(int(key), 1, 8, "header"))] = validate({**DEFAULT, **value})
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            print(f"ignoring {STATE}: {e}", file=sys.stderr)
+            self.config = {}
+
+    def save(self):
+        with open(STATE + ".new", "w") as f:
+            json.dump({"headers": self.config}, f)
+        os.replace(STATE + ".new", STATE)
+
+    def lease(self, on):
+        if on or self.leased:
+            self.board.lease(WATCHDOG if on else 0)
+        self.leased = on
+
+    def release(self, header):
+        self.board.firmware(header)   # raises on failure: the header stays held
+        del self.held[header]
+
+    def release_all(self):
+        for header in list(self.held):
+            self.release(header)
+        self.lease(False)
+
+    def wanted(self, held, config, temp):
+        """Duty for this moment and the reason if safety overrides the setting."""
+        if temp is None:
+            return 100, "CPU temperature unreadable, running at 100 %"
+        if self.hot:
+            held.level = 100
+            return 100, f"CPU reached {HOT:.0f} °C, running at 100 %"
+        if held.stalled >= STALL_TICKS:
+            return 100, "reports 0 RPM, running at 100 %"
+        if config["mode"] == "fixed":
+            held.level = None
+            return config["duty"], None
+        target = interpolate(config["curve"], temp)
+        held.level = target if held.level is None else max(target, held.level - FALL)
+        return held.level, None
+
+    def drive(self, state, config, temp, now):
+        """Bring one header to its duty. Returns a notice."""
+        n = state["header"]
+        held = self.held.setdefault(n, Held())
+        if state["rpm"] > 0:
+            held.spun, held.stalled = True, 0
+        elif held.spun:
+            held.stalled += 1
+        duty, notice = self.wanted(held, config, temp)
+        duty = round(duty)
+        if duty != held.sent or not state["manual"] or now - held.sent_at >= REWRITE:
+            self.board.set_duty(n, duty)
+            held.sent, held.sent_at = duty, now
+        return notice
+
+    def tick(self):
+        temp = error = None
+        headers, now = [], time.monotonic()
+        notices = {}
+        try:
+            if not self.board.fan or not os.path.exists(self.board.fan + "/fan_control_watchdog"):
+                self.board.locate()
+                self.held, self.leased = {}, False
+            temp = self.board.temperature()
+            self.hot = temp is not None and (temp >= HOT or (self.hot and temp >= COOL))
+            headers = self.board.headers()
+            wanted = {n for n, c in self.config.items() if c["mode"] != "auto"}
+            # Handing back comes first. If that fails nothing is written and the lease is not
+            # refreshed, so within seconds the driver gives every header back to the BIOS.
+            for n in [n for n in self.held if n not in wanted or n in self.failed]:
+                self.release(n)
+            if wanted:
+                self.lease(True)      # before any write, so a crash never leaves a fan stuck
+            for state in headers:
+                n = state["header"]
+                if n not in wanted or now < self.failed.get(n, (0, ""))[0]:
+                    continue
+                self.failed.pop(n, None)
+                try:
+                    notices[n] = self.drive(state, self.config[n], temp, now)
+                except OSError as e:
+                    self.failed[n] = (now + RETRY, f"cannot be set: {e}")
+                    self.release(n)
+            if not self.held:
+                self.lease(False)
+        except (OSError, ValueError) as e:
+            error = str(e)
+        for state in headers:
+            n = state["header"]
+            state.update(self.config.get(n, DEFAULT), set_duty=self.config.get(n, DEFAULT)["duty"], duty=state["duty"],
+                         notice=self.failed[n][1] if n in self.failed else notices.get(n))
+        self.status = {"error": error, "temperature": temp, "min_duty": MIN_DUTY, "headers": headers}
+
+    def problems(self):
+        return self.status["error"] or "; ".join(f"{h['label']} {h['notice']}" for h in self.status["headers"] if h["notice"]) or None
+
+    def request(self, line):
+        try:
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                raise ValueError("expected an object")
+            if message.get("cmd") == "set":
+                n = int(number(message.get("header"), 1, 8, "header"))
+                if self.board.fan and not os.path.exists(f"{self.board.fan}/pwm{n}"):
+                    raise ValueError(f"header {n} does not exist")
+                changes = {k: message[k] for k in DEFAULT if k in message}
+                self.config[n] = validate({**DEFAULT, **self.config.get(n, {}), **changes})
+                self.failed.pop(n, None)
+                self.save()
+                self.tick()
+            elif message.get("cmd") != "status":
+                raise ValueError("unknown command")
+            return self.status
+        except (OSError, ValueError, TypeError) as e:
+            return {"refused": str(e)}
+
+
+def daemon():
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    controller = Controller()
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o177)
+    server.bind(SOCKET)
+    os.umask(0o077)
+    if "FAN_UID" in os.environ:
+        os.chown(SOCKET, int(os.environ["FAN_UID"]), -1)
+    server.listen(8)
+    try:
+        due, said = 0.0, None
+        while True:
+            now = time.monotonic()
+            if now >= due:
+                controller.tick()
+                due = now + 1
+                problem = controller.problems()
+                if problem != said:
+                    print(problem or "back to normal", file=sys.stderr, flush=True)
+                    said = problem
+            server.settimeout(max(0.01, due - time.monotonic()))
+            try:
+                client, _ = server.accept()
+            except TimeoutError:
+                continue
+            with client:
+                client.settimeout(0.3)
+                try:
+                    data = b""
+                    while not data.endswith(b"\n") and len(data) < 4096:
+                        part = client.recv(4096)
+                        if not part:
+                            break
+                        data += part
+                    client.sendall(json.dumps(controller.request(data)).encode() + b"\n")
+                except OSError:
+                    pass
+    finally:
+        try:
+            controller.release_all()
+        except OSError as e:
+            print(f"could not hand control back, the driver will within {WATCHDOG} s: {e}", file=sys.stderr)
+        os.unlink(SOCKET)
+
+
+def ask(message):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        try:
+            s.connect(SOCKET)
+        except OSError as e:
+            sys.exit(f"cannot reach the cachy-fan-control service: {e}\nTry: systemctl status cachy-fan-control")
+        s.sendall(json.dumps(message).encode() + b"\n")
+        with s.makefile() as f:
+            reply = json.loads(f.readline())
+    if "refused" in reply:
+        sys.exit(reply["refused"])
+    return reply
+
+
+def show(status):
+    if status["error"]:
+        sys.exit("error: " + status["error"])
+    temp = status["temperature"]
+    print(f"CPU {temp:.1f} °C" if temp is not None else "CPU temperature unreadable")
+    for h in status["headers"]:
+        how = {"auto": "BIOS", "fixed": f"fixed {h['set_duty']} %",
+               "curve": "curve " + " ".join(f"{t}:{d}" for t, d in h["curve"])}[h["mode"]]
+        print(f"{h['header']} {h['label']:<16} {h['rpm']:>5} RPM {h['duty']:>4} %  {how}" + (f"  ! {h['notice']}" if h["notice"] else ""))
+
+
+USAGE = """Usage: cachy-fan-control                               show every header
+       cachy-fan-control HEADER fixed PERCENT          hold one speed
+       cachy-fan-control HEADER curve [TEMP:PERCENT]...  follow CPU temperature, e.g. 40:60 60:80 75:100
+       cachy-fan-control HEADER auto                   give a header back to the BIOS
+       cachy-fan-control daemon                        run the service (root)
+HEADER is the number in the first column."""
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["daemon"]:
+        return daemon()
+    if not args:
+        return show(ask({"cmd": "status"}))
+    try:
+        message = {"cmd": "set", "header": int(args[0]), "mode": args[1]}
+        rest = args[2:]
+        if args[1] == "fixed":
+            message["duty"], = map(int, rest)
+        elif args[1] == "curve" and rest:
+            message["curve"] = [[int(v) for v in point.split(":")] for point in rest]
+        elif args[1] not in ("auto", "curve") or rest:
+            raise ValueError
+    except (ValueError, IndexError):
+        sys.exit(USAGE)
+    show(ask(message))
+
+
+if __name__ == "__main__":
+    main()
