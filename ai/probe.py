@@ -1,6 +1,6 @@
 # Model servers on this PC, found by their usual ports, and those the user listed. Asks for their state only,
 # so it never starts a model or uses tokens.
-import urllib.error, urllib.request
+import ipaddress, urllib.error, urllib.request
 
 USUAL = {11434: "Ollama", 8000: "vLLM", 8080: "llama.cpp", 1234: "LM Studio", 4000: "LiteLLM", 30000: "SGLang"}
 report = Report()
@@ -69,7 +69,9 @@ def ask(server):
     if longest:
         s["facts"].append(f"Context: {longest[0]:,} tokens")
     if code in (401, 403):
-        s.update(level=WARN, state="Needs an API key")
+        # Asking for a key is how it should be. Only a key that it refuses is a problem.
+        s.update(level=WARN, state="Refuses the API key") if key else s.update(state="Runs, asks for a key")
+        s["facts"].append("Its models and load show only with an API key." + ("" if wanted else " To see them, add this server with its key in the tab This PC."))
     _, version = get(base, "/api/version")
     if parse(version).get("version"):
         s["software"] = "Ollama " + str(parse(version)["version"])
@@ -103,7 +105,7 @@ def ask(server):
         s.update(software="llama.cpp", running=m.get("llamacpp:requests_processing"), waiting=m.get("llamacpp:requests_deferred"), made=m.get("llamacpp:tokens_predicted_total"), read=m.get("llamacpp:prompt_tokens_total"))
     elif "alive" in get(base, "/health/liveliness")[1]:
         s["software"] = "LiteLLM"
-        if s["level"] == GOOD:
+        if s["level"] == GOOD and code == 200:
             s["state"] = "Ready"
     else:
         health, text = get(base, "/health")
@@ -113,7 +115,7 @@ def ask(server):
             s["facts"].append("Start it with --metrics to see its load.")
         if health == 503:
             s.update(level=WARN, state="Loading its model")
-        elif s["level"] == GOOD:
+        elif s["level"] == GOOD and code not in (401, 403):
             s["state"] = "Ready"
         if not s["software"]:
             s["software"] = USUAL.get(int(base.rsplit(":", 1)[1])) if s["models"] and wanted is False and base.rsplit(":", 1)[1].isdigit() else ""
@@ -130,12 +132,19 @@ def ask(server):
 
 
 def listening():
-    ports = set()
+    """Each open port and the address that reaches it from here. A server may listen on one address only, such as that of the network."""
+    ports = {}
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         for line in read(path).splitlines()[1:]:
             cells = line.split()
-            if cells[3] == "0A":
-                ports.add(int(cells[1].rsplit(":", 1)[1], 16))
+            if cells[3] != "0A":
+                continue
+            raw, port = cells[1].rsplit(":", 1)
+            ip = ipaddress.ip_address(b"".join(int(raw[i:i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(raw), 8)))
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            host = "127.0.0.1" if ip.is_unspecified else f"[{ip}]" if ip.version == 6 else str(ip)
+            if host == "127.0.0.1" or int(port, 16) not in ports:
+                ports[int(port, 16)] = host
     return ports
 
 
@@ -148,7 +157,8 @@ for entry in parse(read(folder + "/ai.json")).get("servers") or []:
     if re.match(r"https?://[^\s/]+", address):
         wanted.append((entry.get("Name") or address.split("://")[1], address, entry.get("API key", ""), True))
 known = {a.replace("localhost", "127.0.0.1") for _, a, _, _ in wanted}
-here = [(f"Port {p}", f"http://127.0.0.1:{p}", "", False) for p in sorted(USUAL.keys() & listening()) if f"http://127.0.0.1:{p}" not in known]
+ports = listening()
+here = [(f"Port {p}", f"http://{ports[p]}:{p}", "", False) for p in sorted(USUAL.keys() & ports.keys()) if f"http://{ports[p]}:{p}" not in known]
 with concurrent.futures.ThreadPoolExecutor(12) as pool:
     answers = [s for s in pool.map(ask, (wanted + here)[:40]) if s["wanted"] or not (s.get("down") or s.get("other"))]
 

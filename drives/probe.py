@@ -17,13 +17,43 @@ def busctl(*args):
 U = "org.freedesktop.UDisks2"
 
 
+def basic(report, section):
+    """What the kernel itself tells any user, where UDisks2 does not run: temperature, errors, and whether the drive still answers."""
+    watched = 0
+    for path in sorted(glob.glob("/sys/block/*")):
+        name = os.path.basename(path)
+        if not os.path.exists(path + "/device") or re.match(r"(sr|fd|loop|zram|nbd)", name) or not int(read(path + "/size", "0") or 0):
+            continue
+        status, facts, trouble = GOOD, [], []
+        sensors = [p for pattern in ("/device/hwmon*/temp1_input", "/device/hwmon/hwmon*/temp1_input", "/device/device/hwmon/hwmon*/temp1_input") for p in glob.glob(path + pattern)]
+        temp = limit = None
+        if sensors and read(sensors[0]).lstrip("-").isdigit():
+            temp = round(int(read(sensors[0])) / 1000)
+            limit = read(sensors[0].replace("_input", "_max"))
+            limit = round(int(limit) / 1000) if limit.isdigit() and 40000 <= int(limit) <= 120000 else 75 if name.startswith("nvme") else 70
+            if temp >= limit:
+                status = WARN
+                trouble.append(f"{temp} °C is above its limit of {limit} °C")
+        state = read(path + "/device/state")
+        if state in ("offline", "dead", "blocked", "transport-offline"):
+            status = BAD
+            trouble.append("The drive does not answer any more")
+        facts += ["The kernel reports the temperature and whether the drive answers. Wear and age show where UDisks2 runs."]
+        watched += 1
+        model = " ".join(filter(None, (read(path + "/device/vendor").replace("ATA", ""), read(path + "/device/model")))).strip() or "Drive"
+        report.find(status, f"{model}: {trouble[0]}" if trouble else "")
+        section.row(status, model, name, size(int(read(path + "/size")) * 512), "–" if temp is None else f"{temp} °C", "–", "–", "–", detail="\n".join(trouble + facts))
+    section.sort()
+    basic.used = True
+    return watched
+
+
 def drives(report):
     section = report.section("Drives", "*Drive", "Device", ">Size", ">Temperature", ">Life used", ">Errors", ">Powered on",
                              note="Choose a drive for details.", empty="No drives with health data were found.")
     objects = busctl("call", U, "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
     if objects is None:
-        section["empty"] = "UDisks2 is not available here. Install the package udisks2 to see drive health."
-        return 0
+        return basic(report, section)
     names = {}
     for o in objects.values():
         block = o.get(U + ".Block")
@@ -151,7 +181,8 @@ def filesystems(report):
         report.sections.remove(section)
 
 
+virtual = run("systemd-detect-virt", "--vm")[1] == 0
 report = Report()
 watched = drives(report)
 filesystems(report)
-report.send(f"{many(watched, 'drive')} healthy" if watched else "No drive reports its health here")
+report.send(f"{many(watched, 'drive')} seen, no errors reported" if getattr(basic, "used", False) and watched else f"{many(watched, 'drive')} healthy" if watched else "Virtual drives, so there is no health to report" if virtual else "No drive reports its health here")

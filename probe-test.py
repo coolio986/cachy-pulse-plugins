@@ -56,7 +56,7 @@ def drives():
     r = probe("drives", {"busctl": 'case "$*" in *GetManagedObjects*) ' + say({"type": "x", "data": [objects]}) + ";;\n*NVMe*) " + say({"type": "x", "data": [typed({**health, "percent_used": 85, "wctemp": 300})]}) + ";;\n*) exit 1 ;; esac"})
     assert rows(r, "Drives")["Good"]["status"] == "warn" and "85 %" in rows(r, "Drives")["Good"]["detail"]
     r = probe("drives", {"busctl": "exit 1"})
-    assert "udisks2" in r["sections"][0]["empty"]
+    assert r["status"] != "bad" and "nstall" not in json.dumps(r["sections"][0]), r  # Without UDisks2, the kernel has to do.
 
 
 def services():
@@ -72,6 +72,12 @@ def services():
     units = "\n\n".join([unit("web", "active", "running"), unit("db", "failed", "failed", Result="exit-code", ExecMainStatus=3), unit("flaky", "active", "running", NRestarts=2),
                          unit("loop", "activating", "auto-restart", NRestarts=9), unit("off", "inactive", "dead")])
     log = "\n".join([entry(9000, "old 12"), entry(60, "new 1"), entry(50, "new 2"), entry(3 * 86400, "always 5"), entry(40, "always 7"), entry(30, "disk gone", "kernel", 2), entry(20, "just loud", "gui", 2)])
+    # A part of a desktop is no fault where nobody uses one, and is where somebody does.
+    portal = unit("portal", "failed", "failed", Result="exit-code", PartOf="graphical-session.target")
+    for active, status in (("exit 3", "none"), ("exit 0", "bad")):
+        fake = f'case "$*" in *is-active*) {active} ;; *--user*) {say(portal)};; *) {say(unit("web", "active", "running"))};; esac'
+        r = probe("services", {"systemctl": fake, "journalctl": "exit 1"})
+        assert {**rows(r, "Needs"), **rows(r, "Running")}["portal (user)"]["status"] == status and (r["status"] == "bad") == (status == "bad"), r
     boots = [{"index": -1, "boot_id": "b1", "first_entry": int((now - 9e4) * 1e6), "last_entry": int((now - 7e4) * 1e6)}, {"index": 0, "boot_id": "b2", "first_entry": 1, "last_entry": int(now * 1e6)}]
     crash = entry(100, "crashed", COREDUMP_EXE="/usr/bin/thing", COREDUMP_SIGNAL_NAME="SIGSEGV")
     journal = f'case "$*" in *--list-boots*) {say(boots)};;\n*MESSAGE_ID*) {say(crash)};;\n*"-b b1"*) echo "%s" ;;\n*"-p 3"*) {say(log)};;\n*"-u db"*) echo "db: no such table" ;; esac'
@@ -94,11 +100,22 @@ def updates():
     apt = "echo 'Inst openssl [3.0.1] (3.0.2 Debian-Security:12/stable-security [amd64])'; echo 'Inst vim [9.0] (9.1 Debian:12/stable [amd64])'; echo 'Conf vim (9.1 Debian:12/stable [amd64])'"
     r = probe("updates", {"apt-get": apt})
     assert r["status"] == "bad" and {k: v["status"] for k, v in rows(r, "Pending").items()} == {"openssl": "bad", "vim": "none"}, r
-    r = probe("updates", {"pacman": "exit 1", "checkupdates": "echo 'linux 6.1-1 -> 6.2-1'; echo 'held 1-1 -> 2-1 [ignored]'"})
+    # The first server is gone and the second has a list that does not fit its signature. pacman itself would stop there.
+    for name, text in (("stale", "old"), ("fine", "new")):
+        (tmp / name).mkdir()
+        (tmp / name / "extra.db").write_text(text)
+        (tmp / name / "extra.db.sig").write_text("for new")
+    conf = f"[options]\nDBPath = /var/lib/pacman/\nIgnorePkg = held\n[extra]\n" + "".join(f"Server = file://{tmp}/{n}\n" for n in ("gone", "stale", "fine"))
+    pacman = """while [ $# -gt 0 ]; do case "$1" in -Sl|-Qu) do=$1 ;; --dbpath) db=$2 ;; esac; shift; done
+[ -n "$db" ] || { echo 'old 1-1 -> 2-1'; exit 0; }
+[ "$(/bin/cat "$db/sync/extra.db")" = new ] || { echo 'error: extra: signature is invalid' >&2; exit 1; }
+[ $do = -Sl ] || { echo 'linux 6.1-1 -> 6.2-1'; echo 'held 1-1 -> 2-1 [ignored]'; }"""
+    r = probe("updates", {"pacman": pacman, "pacman-conf": say(conf)})
     assert list(rows(r, "Pending")) == ["linux"] and r["status"] in ("warn", "bad"), r
-    r = probe("updates", {"pacman": "echo 'old 1-1 -> 2-1'", "checkupdates": "exit 1"})
+    assert "do not fit their signature" in rows(r, "This system")["Package server"]["cells"][1]
+    r = probe("updates", {"pacman": pacman, "pacman-conf": say(conf.replace("fine", "gone"))})
     assert "could not be fetched" in rows(r, "This system")["Check"]["cells"][1] and list(rows(r, "Pending")) == ["old"]
-    r = probe("updates", {"pacman": "exit 1", "checkupdates": "exit 2"})
+    r = probe("updates", {"pacman": "exit 1", "pacman-conf": say(conf.replace("stale", "fine"))})
     assert not rows(r, "Pending")
     dnf = "case \"$*\" in *check-update*) echo; echo 'curl.x86_64  8.2-1.fc43  updates'; echo 'nano.x86_64  8.0-1.fc43  updates'; exit 100 ;; *updateinfo*) echo 'FEDORA-1 Important/Sec. curl-8.2-1.fc43.x86_64' ;; esac"
     r = probe("updates", {"dnf": dnf, "rpm": "echo 'curl 8.1-1.fc43'; echo 'nano 7-1.fc43'"})
@@ -185,10 +202,22 @@ def ai():
     r = probe("ai", {})
     got = {k: (v["status"], v["cells"][1], v["cells"][3]) for k, v in rows(r, "Servers").items() if k in names or k == "Junk"}
     assert got["V"] == ("warn", "vLLM 1.2", "Working, with a queue") and got["O"][:2] == ("warn", "Ollama 0.9") and got["L"] == ("warn", "llama.cpp", "Loading its model"), got
-    assert got["K"] == ("warn", "LiteLLM", "Needs an API key") and got["Gone"][0] == "bad" and "Junk" not in got and r["status"] == "bad", got
+    assert got["K"] == ("warn", "LiteLLM", "Refuses the API key") and got["Gone"][0] == "bad" and "Junk" not in got and r["status"] == "bad", got
     assert {m["name"]: m["value"] for m in r["metrics"]}["Writing"] >= 1500
     assert not [s for s in seen if s[0] == thief], "followed a redirect with the key"
     assert {s[2] for s in seen if s[0] == vllm and s[2]} == {"Bearer secret-V"}
+
+    # A server that listens on one address only is found there.
+    try:
+        only = http.server.ThreadingHTTPServer(("127.0.0.3", 30000), http.server.BaseHTTPRequestHandler)
+    except OSError:
+        only = None  # Something else uses this port here.
+    if only:
+        source = (here / "build/ai/probe").read_text() if (here / "build/ai/probe").exists() else ""
+        scope = {"ipaddress": __import__("ipaddress"), "sys": sys, "read": lambda p: pathlib.Path(p).read_text()}
+        exec(source[source.index("def listening():"):source.index("wanted = []")], scope)
+        assert scope["listening"]()[30000] == "127.0.0.3"
+        only.server_close()
 
     # The overview: 127.0.0.2 stands for another PC. One of its servers is also listed here, one is not, and one does not answer from here.
     (tmp / "ai.json").write_text(json.dumps({"servers": [{"Name": "Listed", "Address": f"127.0.0.2:{vllm}"}, {"Name": "Shut", "Address": "127.0.0.2:9"}]}))

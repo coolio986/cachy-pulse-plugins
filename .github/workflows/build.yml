@@ -79,7 +79,7 @@ jobs:
               if command -v apt-get >/dev/null; then apt-get update -qq; apt-get install -qqy --no-install-recommends python3 >/dev/null 2>&1
               elif command -v dnf >/dev/null; then dnf install -qy python3
               elif command -v zypper >/dev/null; then for i in 1 2 3 4; do zypper -nq refresh && break; sleep 20; done; zypper -nq install python3
-              else pacman -Sy --noconfirm python pacman-contrib fakeroot >/dev/null; fi
+              else pacman -Sy --noconfirm python >/dev/null; fi
               python3 probe-test.py real'
 
   # The one file has to load in every released package of Cachy Pulse.

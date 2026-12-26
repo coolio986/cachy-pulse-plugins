@@ -5,7 +5,7 @@ report = Report()
 
 
 def units(*scope):
-    out, code = run("systemctl", *scope, "show", "*.service", "--no-pager", "-p", "Id,Description,ActiveState,SubState,Result,NRestarts,ExecMainStatus,StateChangeTimestamp,MainPID")
+    out, code = run("systemctl", *scope, "show", "*.service", "--no-pager", "-p", "Id,Description,PartOf,After,Requisite,ActiveState,SubState,Result,NRestarts,ExecMainStatus,StateChangeTimestamp,MainPID")
     for block in (out or "").split("\n\n") if not code else []:
         unit = dict(line.split("=", 1) for line in block.strip().splitlines() if "=" in line)
         if unit.get("Id") and unit.get("ActiveState") in ("active", "activating", "deactivating", "reloading", "failed"):
@@ -36,6 +36,9 @@ problems = report.section("Needs attention", "Service", "*What", "State", ">Sinc
 running = report.section("Running services", "Service", "*What", "State", ">Restarts", ">Since")
 active = failed = 0
 system = "/run/systemd/system"
+# Without a desktop session, such as on a server, the parts of a desktop cannot start. Something that asks for them does not make that a fault.
+desktop = run("systemctl", "--user", "is-active", "graphical-session.target")[1] == 0
+idle = set()
 if not os.path.isdir(system):
     problems["empty"] = "This PC does not use systemd."
 for scope, where in ((("--system",), ""), (("--user",), " (user)")):
@@ -44,6 +47,10 @@ for scope, where in ((("--system",), ""), (("--user",), " (user)")):
         if where and u["Id"].startswith("app-") and u["ActiveState"] == "active":
             continue  # A program that the desktop started, not a service
         restarts, when = int(u.get("NRestarts") or 0), "–" if age is None else ago(age)
+        if where and not desktop and u["ActiveState"] != "active" and "graphical-session.target" in " ".join(u.get(k, "") for k in ("PartOf", "After", "Requisite")).split():
+            idle.add(u.get("Description") or u["Id"])
+            running.row(NONE, name, u["Description"], "Needs a desktop session", "–", when, detail="It belongs to a desktop, and nobody is logged in to one here. This is normal on a PC that is used over the network.")
+            continue
         if u["ActiveState"] == "failed":
             failed += 1
             report.find(BAD, f"{name} has failed")
@@ -69,6 +76,8 @@ for e in log("--since", "-7d", "-p", "3"):
     if who == "systemd-coredump":
         continue
     first = e["MESSAGE"].strip().split("\n")[0]
+    if who == "systemd" and any(d in first for d in idle):
+        continue
     g = groups.setdefault((who, re.sub(r"0x[0-9a-f]+|[0-9a-f]{8,}|\d+", "#", first)), {"n": 0, "at": 0, "first": e["at"], "bad": False, "last": ""})
     g["n"] += now - e["at"] < DAY
     # Many programs call harmless things critical. The kernel does not, nor does anyone call them an emergency.

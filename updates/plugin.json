@@ -2,7 +2,7 @@
   "id": "updates",
   "title": "Updates",
   "summary": "Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries. Knows pacman, apt, dnf, zypper and Flatpak. Asks your package servers every three hours and installs nothing.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "api": 4,
   "every": 10800,
   "live": 10800

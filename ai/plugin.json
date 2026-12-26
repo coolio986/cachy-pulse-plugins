@@ -2,7 +2,7 @@
   "id": "ai",
   "title": "AI servers",
   "summary": "Which model servers are up, the loaded model, tokens per second, requests waiting and GPU memory. Each PC shows its own servers, and This PC shows all of them. Finds Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM, and asks servers you add by address.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "api": 4,
   "every": 30,
   "live": 3,

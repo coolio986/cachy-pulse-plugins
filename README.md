@@ -4,7 +4,7 @@ Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that w
 
 | Plugin | What it does | Works on |
 | --- | --- | --- |
-| Drive health | Wear, temperature, errors and early signs of failure of SSDs and hard disks, plus the error counts of Btrfs and software RAID | Every PC with UDisks2 |
+| Drive health | Wear, temperature, errors and early signs of failure of SSDs and hard disks, plus the error counts of Btrfs and software RAID | Every PC. Wear and age only where UDisks2 runs |
 | Services and logs | Failed and restarting services, new errors in the log, crashes and unclean shutdowns | Every PC with systemd |
 | Containers | State, health, restarts, CPU and memory of Docker and Podman containers | Every PC |
 | Updates | Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries | Arch, Debian, Ubuntu, Fedora, openSUSE and relatives |

@@ -1,3 +1,5 @@
+import http.client, tempfile, urllib.error, urllib.request
+
 # Pending updates, and whether what runs still matches what is installed. Installs nothing and changes no package list.
 report = Report()
 section = report.section("Pending updates", "Package", "Installed", "*Available", "Source", empty="Everything is up to date.")
@@ -20,14 +22,90 @@ def mtime(*patterns):
     return max(times) if times else None
 
 
+def fetch():
+    """Pending updates by the current package lists, and the servers whose lists pacman refused. Needs nothing but pacman.
+
+    The lists go to a temporary folder, and pacman checks their signatures there as always. It would stop at a server whose
+    list does not fit its signature. This goes on to the next one."""
+    settings, code = run("pacman-conf")
+    if code:
+        return None, []
+    options, repos, repo = [], {}, "options"
+    for line in settings.splitlines():
+        if line.startswith("["):
+            repo = line.strip("[]")
+        elif repo == "options":
+            if not line.startswith(("DBPath", "LogFile")):
+                options.append(line)
+        else:
+            repos.setdefault(repo, []).append(line)
+    root = (re.search(r"^DBPath = (.+)$", settings, re.M) or [0, "/var/lib/pacman/"])[1]
+    folder, until, refused = tempfile.mkdtemp(prefix="cachy-pulse-"), time.monotonic() + 60, []
+
+    def pacman(names, *args):
+        conf = f"{folder}/{'all' if len(names) != 1 else names[0]}.conf"
+        with open(conf, "w") as f:
+            f.write("\n".join(["[options]", *options] + [line for n in names for line in [f"[{n}]", *repos[n]]]) + "\n")
+        return run("pacman", *args, "--color", "never", "--config", conf, "--dbpath", folder)
+
+    def get(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cachy-pulse"}), timeout=max(1, min(15, until - time.monotonic()))) as r:
+            return r.read(64 << 20)
+
+    def load(name):
+        for server in [line[9:] for line in repos[name] if line.startswith("Server = ")][:8]:
+            if time.monotonic() > until:
+                break
+            file = f"{folder}/sync/{name}.db"
+            try:
+                content = get(f"{server}/{name}.db")
+                try:
+                    signature = get(f"{server}/{name}.db.sig")
+                except urllib.error.HTTPError as e:
+                    if e.code not in (403, 404):
+                        raise
+                    signature = None  # Many repositories sign only their packages. pacman knows whether that is enough.
+            except (OSError, ValueError, http.client.HTTPException):
+                continue  # pacman goes on to the next one here too.
+            for path, data in ((file, content), (file + ".sig", signature)):
+                if data is not None:
+                    with open(path, "wb") as f:
+                        f.write(data)
+                elif os.path.exists(path):
+                    os.remove(path)
+            if pacman([name], "-Sl", name)[1] == 0:
+                return True
+            refused.append(server)
+        return False
+
+    try:
+        os.mkdir(folder + "/sync")
+        os.symlink(os.path.join(root, "local"), folder + "/local")
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            if not repos or not all(list(pool.map(load, repos))):
+                return None, refused
+        out, code = pacman(list(repos), "-Qu")
+        return out if out is not None and (not code or not out.strip()) else None, refused
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 os_release = dict(line.split("=", 1) for line in read("/etc/os-release").splitlines() if "=" in line)
 if shutil.which("pacman"):
     source = "pacman"
-    out, code = run("checkupdates", "--nocolor", timeout=60)
-    if code not in (0, 2):  # It is part of pacman-contrib. Without it, only the lists of the last "pacman -Sy" are known.
+    out, broken = fetch()
+    if broken:
+        for host in sorted({url.split("/")[2] for url in broken if url.count("/") > 2}):
+            files = [f for f in ["/etc/pacman.conf", *sorted(glob.glob("/etc/pacman.d/*mirrorlist"))] if re.search(r"^Server\s*=\s*\w+://" + re.escape(host) + "/", read(f), re.M)]
+            report.find(WARN, f"The package server {host} is broken")
+            state.row(WARN, "Package server", f"{host} sends lists that do not fit their signature, so updating stops there", detail=(
+                "This happens when a mirror is caught halfway through copying. pacman then refuses the lists, which is right, but does not try the next server.\n\n"
+                "It may be fine again in a few hours. To leave this server out:\n"
+                + (f"sudo sed -i -E 's|^Server *= *[a-z]+://{host}/|#&|' {' '.join(files)}\n" if files else "Remove it from the servers in /etc/pacman.conf\n") + "sudo pacman -Syu"))
+    if out is None:  # Offline, for example. Then only the lists of the last "pacman -Sy" are known.
         out, code = run("pacman", "-Qu", "--color", "never")
         checked = mtime("/var/lib/pacman/sync/*.db")
-        stale = "The current package lists could not be fetched" + ("" if shutil.which("checkupdates") else ", because pacman-contrib is not installed") + "."
+        stale = "The current package lists could not be fetched."
     for line in (out or "").splitlines():
         m = re.match(r"(\S+) (\S+) -> (\S+)( \[ignored\])?", line)
         if m and not m[4]:
