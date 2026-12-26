@@ -13,7 +13,12 @@ class Docker(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
+        for attempt in range(100):
+            try:
+                return self.sock.connect(self.path)
+            except BlockingIOError:  # Its queue is full for a moment.
+                time.sleep(0.05)
+        raise OSError("too busy")
 
 
 def docker(path, what):

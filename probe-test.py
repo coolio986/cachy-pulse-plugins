@@ -139,6 +139,7 @@ def containers():
 
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
+        request_queue_size = 1  # Full at once, as a busy Docker can be
 
     server = Server(str(tmp / "docker.sock"), Answer)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -193,7 +194,7 @@ def ai():
 if sys.argv[1:] == ["real"]:
     jobs = {n: (lambda n=n: probe(n)) for n in ("drives", "services", "containers", "updates", "ai")}
 else:
-    jobs = {f.__name__: f for f in (drives, services, containers, updates, ai)}
+    jobs = {f.__name__: f for f in (drives, services, containers, updates, ai) if f.__name__ in (sys.argv[1:] or [f.__name__])}
 with concurrent.futures.ThreadPoolExecutor() as pool:
     for name, job in {n: pool.submit(f) for n, f in jobs.items()}.items():
         report = job.result()
