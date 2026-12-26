@@ -1,0 +1,9 @@
+{
+  "id": "containers",
+  "title": "Containers",
+  "summary": "State, health, restarts, CPU and memory of Docker and Podman containers. Works on every PC you watch.",
+  "version": "1.0.0",
+  "api": 4,
+  "every": 30,
+  "live": 5
+}

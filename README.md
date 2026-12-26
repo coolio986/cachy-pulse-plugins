@@ -1,10 +1,17 @@
 # Cachy Pulse plugins
 
-Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse) that need particular hardware. They need Cachy Pulse 1.2 or newer.
+Extras for [Cachy Pulse](https://github.com/coolio986/cachy-pulse). Those that work on every PC need Cachy Pulse 1.3 or newer, Fan control needs 1.2.
 
-| Plugin | What it does | Needs |
+| Plugin | What it does | Works on |
 | --- | --- | --- |
-| [Fan control](fan-control/README.md) | Sets the speed of case fans, CPU fans and cooler pumps, fixed or by CPU temperature | An MSI board with a Nuvoton NCT6687D |
+| Drive health | Wear, temperature, errors and early signs of failure of SSDs and hard disks, plus the error counts of Btrfs and software RAID | Every PC with UDisks2 |
+| Services and logs | Failed and restarting services, new errors in the log, crashes and unclean shutdowns | Every PC with systemd |
+| Containers | State, health, restarts, CPU and memory of Docker and Podman containers | Every PC |
+| Updates | Pending updates and security fixes, whether a restart is due, and whether the NVIDIA driver still matches its libraries | Arch, Debian, Ubuntu, Fedora, openSUSE and relatives |
+| AI servers | Which model servers are up, the loaded model, tokens per second, waiting requests and GPU memory. Knows Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM | Every PC, and servers you add by address |
+| [Fan control](fan-control/README.md) | Sets the speed of case fans, CPU fans and cooler pumps, fixed or by CPU temperature | This PC only, an MSI board with a Nuvoton NCT6687D |
+
+All but Fan control only read, and use no administrator rights. They need `python3` on the PC they look at. Green means fine, yellow means look at it when you have time, red means act.
 
 ## Install
 
@@ -12,11 +19,36 @@ In Cachy Pulse, open **Settings** at the bottom left, then **Plugins**. For a PC
 
 Cachy Pulse downloads over HTTPS and compares each file with the checksum in the release's `index.json`. A plugin runs with your rights inside Cachy Pulse, so install only those you trust.
 
+## What they read and where it goes
+
+- What a plugin reads on another PC travels over the encrypted SSH connection of Cachy Pulse and is not stored. Log messages, the names of services and containers, and server addresses may be private, so think of that when you share a screenshot.
+- Another PC runs only the plugins that were installed there after a login. The key that Cachy Pulse uses can name one of them, but cannot send it anything or start something else.
+- **Updates** asks your package servers for their current lists, every three hours. **AI servers** asks the servers for their state and never sends a prompt. An API key goes only to the address it was entered for, and redirects are not followed. No other plugin uses the network.
+
 ## Write one
 
-Make a folder named after the plugin's id with `plugin.cpp` and `plugin.json`, and `install.sh` if it needs parts in the system. `install.sh` runs as root after the user agrees, and `install.sh remove` has to undo it. The interface is in `include/plugin-api.h`, a copy of the file in Cachy Pulse. Use only public Qt 6.4 API.
+Make a folder named after the plugin's id with a `plugin.json` and one of these.
 
-`./build.sh` builds everything into `build/`. Try it with `CACHY_PULSE_PLUGINS=$PWD/build cachy-pulse-gui`.
+**A report** works on every PC. Write `probe.py`, which prints one JSON object and exits within 90 seconds. `build.sh` puts `lib/report.py` before it, which has helpers for all of this. Read only, take no arguments, and expect to run as an ordinary user.
+
+```json
+{
+  "status": "warn",
+  "summary": "One line for the top of the page",
+  "metrics": [{"name": "Memory", "value": 1048576, "unit": "B", "max": 4194304, "status": "good"}],
+  "sections": [{
+    "title": "Drives", "note": "Shown above the table", "empty": "Shown when there are no rows",
+    "columns": ["Name", "*What", ">Size"],
+    "rows": [{"status": "good", "cells": ["one", "text", "5 GiB"], "detail": "Shown when the row is chosen"}]
+  }]
+}
+```
+
+`status` is `good`, `warn`, `bad` or `none`. A metric with `"counter": true` is shown as its rate per second. `*` marks the column that takes the free space, `>` a column of numbers. In `plugin.json`, `"api"` is 4, `every` is the number of seconds between checks and `live` the same while the page is open. `settings` describes a list that the user can edit, see `ai/plugin.json`.
+
+**A page of its own** works on the PC it is installed on. Write `plugin.cpp`, and `install.sh` if it needs parts in the system. `install.sh` runs as root after the user agrees, and `install.sh remove` has to undo it. The interface is in `include/plugin-api.h`, a copy of the file in Cachy Pulse, and `"api"` is 3. Use only public Qt 6.4 API.
+
+`./build.sh` builds everything into `build/`. Try it with `CACHY_PULSE_PLUGINS=$PWD/build cachy-pulse-gui`. `python3 probe-test.py` tests the reports against made-up tools and servers.
 
 ## Release
 

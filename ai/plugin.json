@@ -1,0 +1,22 @@
+{
+  "id": "ai",
+  "title": "AI servers",
+  "summary": "Which model servers are up, the loaded model, tokens per second, requests waiting and GPU memory. Finds Ollama, vLLM, SGLang, llama.cpp, LM Studio and LiteLLM on every PC you watch, and asks servers you add by address.",
+  "version": "1.0.0",
+  "api": 4,
+  "every": 30,
+  "live": 3,
+  "settings": {
+    "key": "servers",
+    "title": "AI servers",
+    "note": "Model servers on this PC are found by themselves. Add servers on other PCs here, for example 10.0.0.5:8000. A key is stored in a file that only you can read and is sent only to its own server. Over a plain http address, others on the network could read it.",
+    "columns": [
+      "Name",
+      "Address",
+      "API key"
+    ],
+    "secret": [
+      "API key"
+    ]
+  }
+}

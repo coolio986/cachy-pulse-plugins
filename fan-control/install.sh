@@ -56,9 +56,10 @@ if ! modprobe nct6687; then
     exit 1
 fi
 # Everything that can fail for want of something is behind us, so what runs now is replaced only here.
-systemctl stop $service.service pump-control.service 2>/dev/null || true
+# One at a time: systemctl stops none of them if it does not know one.
+for old in $service pump-control; do systemctl stop $old.service 2>/dev/null || true; done
 if pgrep -f '(pump|fan)-control daemon' >/dev/null; then
-    echo "The control program is still running in a terminal. Press Ctrl+C there, then try again." >&2; exit 1
+    echo "Another fan control program is still running. If you started it in a terminal, press Ctrl+C there, then try again." >&2; exit 1
 fi
 
 echo "blacklist nct6683" > /etc/modprobe.d/$service.conf

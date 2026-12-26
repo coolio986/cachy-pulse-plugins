@@ -1,0 +1,9 @@
+{
+  "id": "services",
+  "title": "Services and logs",
+  "summary": "Green, yellow and red lights for system services, new errors in the log, crashed programs and shutdowns that were not clean. Works on every PC you watch.",
+  "version": "1.0.0",
+  "api": 4,
+  "every": 60,
+  "live": 10
+}

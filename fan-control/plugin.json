@@ -2,6 +2,6 @@
   "id": "fan-control",
   "title": "Fan control",
   "summary": "Sets the speed of case fans, CPU fans and cooler pumps, fixed or by CPU temperature. For MSI boards with a Nuvoton NCT6687D controller, such as the MAG X670E TOMAHAWK WIFI. Setup installs the nct6687 driver if it is missing and a small background service, and asks for an administrator password.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api": 3
 }

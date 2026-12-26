@@ -1,0 +1,9 @@
+{
+  "id": "drives",
+  "title": "Drive health",
+  "summary": "Wear, temperature, errors and early signs of failure of SSDs and hard disks, plus the error counts of Btrfs and software RAID. Needs UDisks2, which most desktops have. Works on every PC you watch.",
+  "version": "1.0.0",
+  "api": 4,
+  "every": 300,
+  "live": 60
+}

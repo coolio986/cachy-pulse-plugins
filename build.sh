@@ -8,10 +8,16 @@ tag=${1:-dev}
 rm -rf build dist; mkdir -p build dist
 for info in */plugin.json; do
     id=${info%/plugin.json}
+    mkdir "build/$id"
+    if [ -f "$id/probe.py" ]; then # A report. Every probe carries the shared part, so it is a single file.
+        { echo '#!/usr/bin/python3 -I'; cat lib/report.py "$id/probe.py"; } > "build/$id/probe"
+        chmod 755 "build/$id/probe"
+        cp "$id/plugin.json" LICENSE "build/$id/"
+        continue
+    fi
     c++ ${CXXFLAGS:--O2 -Wall -Wextra} -std=c++17 -fPIC -fvisibility=hidden -shared -Wl,--no-undefined -Iinclude \
         $(pkg-config --cflags Qt6Widgets Qt6Network) "$id/plugin.cpp" -o "$id/plugin.so" $(pkg-config --libs Qt6Widgets Qt6Network)
     strip "$id/plugin.so"
-    mkdir "build/$id"
     (cd "$id" && tar -cf - --exclude=test.py --exclude=__pycache__ --exclude=plugin.cpp .) | tar -xf - -C "build/$id"
     rm "$id/plugin.so"
     cp LICENSE "build/$id/LICENSE"

@@ -41,6 +41,46 @@ jobs:
       - run: make -C app -j4 gui-test cachy-pulse-agent
       - run: ./build.sh
       - run: python3 fan-control/test.py app/gui-test
+      - run: python3 probe-test.py
+      - run: ./setup-test.sh debian:13
+      - run: ./setup-test.sh archlinux:latest
+      # Real containers in every state, with both engines
+      - run: |
+          for e in docker podman; do
+              $e run -d --name $e-good --health-cmd true --health-interval 1s docker.io/library/busybox:latest sleep 300
+              $e run -d --name $e-sick --health-cmd false --health-interval 1s --health-retries 1 docker.io/library/busybox:latest sleep 300
+              $e run --name $e-failed docker.io/library/busybox:latest sh -c 'exit 3' || true
+              $e run --name $e-done docker.io/library/busybox:latest true
+          done
+          sleep 5; podman healthcheck run podman-good || true; podman healthcheck run podman-sick || true
+          build/containers/probe | tee report.json
+          python3 - <<'END'
+          import json
+          rows = {r["cells"][0]: r for r in json.load(open("report.json"))["sections"][0]["rows"]}
+          for e in ("docker", "podman"):
+              got = [rows[f"{e}-{n}"]["status"] for n in ("good", "sick", "failed", "done")]
+              assert got == ["good", "bad", "warn", "none"], (e, got)
+              assert "%" in rows[e + "-good"]["cells"][3] and "B" in rows[e + "-good"]["cells"][4], rows[e + "-good"]
+          END
+
+  # The probes on the real tools of each distribution
+  distributions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:24.04", "ubuntu:26.04", "fedora:43", "fedora:45", "opensuse/tumbleweed:latest", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          mkdir build && for p in */probe.py; do d=build/$(dirname "$p"); mkdir "$d"; { echo '#!/usr/bin/python3 -I'; cat lib/report.py "$p"; } > "$d/probe"; chmod 755 "$d/probe"; done
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} sh -c '
+              if command -v apt-get >/dev/null; then apt-get update -qq; apt-get install -qqy --no-install-recommends python3 >/dev/null 2>&1
+              elif command -v dnf >/dev/null; then dnf install -qy python3
+              elif command -v zypper >/dev/null; then for i in 1 2 3 4; do zypper -nq refresh && break; sleep 20; done; zypper -nq install python3
+              else pacman -Sy --noconfirm python pacman-contrib fakeroot >/dev/null; fi
+              python3 probe-test.py real'
 
   # The one file has to load in every released package of Cachy Pulse.
   load:
@@ -76,7 +116,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, load]
+    needs: [test, distributions, load]
     runs-on: ubuntu-latest
     permissions:
       contents: write
